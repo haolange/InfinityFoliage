@@ -19,7 +19,7 @@ namespace Landscape.FoliagePipeline
         private struct Build
         {
             public JobHandle handle;
-            public float scale;
+            public GrassDensity scale;
             public NativeArray<int> counts;
             public NativeArray<int> offsets;
             public NativeArray<GrassElement> elements;
@@ -52,7 +52,7 @@ namespace Landscape.FoliagePipeline
         private bool m_KnownEmpty;
         private int m_InstanceCount;
         private int m_Generation;
-        private float m_DensityScale;
+        private GrassDensity m_Scale;
 
         internal bool IsKnownEmpty { get { return m_KnownEmpty; } }
 
@@ -66,8 +66,8 @@ namespace Landscape.FoliagePipeline
             m_TerrainOrigin = terrainOrigin;
             m_PixelSize = pixelSize;
             m_PageTransform = new float4(terrainOrigin + (m_Layout.texels.xy * pixelSize), (m_Layout.texels.zw - m_Layout.texels.xy) * pixelSize / 65536f);
-            m_Counts = new int[m_Layout.cellCount];
-            m_Offsets = new int[m_Layout.cellCount];
+            m_Counts = new int[m_Layout.cellCount * 2];
+            m_Offsets = new int[m_Counts.Length];
         }
 
         internal void SetResident(in bool resident)
@@ -115,10 +115,10 @@ namespace Landscape.FoliagePipeline
             };
         }
 
-        internal void SetDensityScale(in float scale)
+        internal void SetDensity(in GrassDensity scale)
         {
-            if (m_DensityScale == scale) { return; }
-            m_DensityScale = scale;
+            if (math.all(m_Scale.share == scale.share)) { return; }
+            m_Scale = scale;
             if (m_Density.IsCreated && !m_Building) { StartBuild(); }
         }
 
@@ -126,16 +126,15 @@ namespace Landscape.FoliagePipeline
         private void StartBuild()
         {
             if (m_KnownEmpty) { return; }
-            m_Build.scale = m_DensityScale;
-            m_Build.counts = new NativeArray<int>(m_Layout.cellCount, Allocator.Persistent);
-            m_Build.offsets = new NativeArray<int>(m_Layout.cellCount, Allocator.Persistent);
+            m_Build.scale = m_Scale;
+            m_Build.counts = new NativeArray<int>(m_Counts.Length, Allocator.Persistent);
+            m_Build.offsets = new NativeArray<int>(m_Counts.Length, Allocator.Persistent);
             m_Build.elements = new NativeArray<GrassElement>(m_InstanceCount, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            int scaleQ = (int)((m_DensityScale * 65536f) + 0.5f);
 
             var countJob = new GrassPageCountJob();
             {
                 countJob.page = m_Layout;
-                countJob.scaleQ = scaleQ;
+                countJob.scale = m_Scale;
                 countJob.density = m_Density;
                 countJob.counts = m_Build.counts;
             }
@@ -151,7 +150,7 @@ namespace Landscape.FoliagePipeline
             var scatterJob = new GrassPageScatterJob();
             {
                 scatterJob.page = m_Layout;
-                scatterJob.scaleQ = scaleQ;
+                scatterJob.scale = m_Scale;
                 scatterJob.pixelSize = m_PixelSize;
                 scatterJob.terrainOrigin = m_TerrainOrigin;
                 scatterJob.density = m_Density;
@@ -167,9 +166,10 @@ namespace Landscape.FoliagePipeline
         {
             if (!m_Building || !m_Build.handle.IsCompleted) { return; }
             m_Build.handle.Complete();
-            if (m_Build.scale == m_DensityScale)
+            bool current = math.all(m_Build.scale.share == m_Scale.share);
+            if (current)
             {
-                int last = m_Layout.cellCount - 1;
+                int last = m_Counts.Length - 1;
                 int total = m_Build.offsets[last] + m_Build.counts[last];
                 if (!FoliageResidency.TryReserveUpload(Time.frameCount, (long)total * ElementSize)) { return; }
                 ReleaseBuffer();
@@ -184,7 +184,7 @@ namespace Landscape.FoliagePipeline
             }
             m_Building = false;
             m_Build.Dispose(default);
-            if (m_Build.scale != m_DensityScale) { StartBuild(); }
+            if (!current) { StartBuild(); }
         }
 
         private void ReleaseBuffer()
@@ -195,10 +195,10 @@ namespace Landscape.FoliagePipeline
             m_Buffer = null;
         }
 
-        internal void AppendDraws(byte[] visibleCells, DrawRun[] runs, List<GrassDraw> draws)
+        internal void AppendDraws(byte[] cellLayers, DrawRun[] runs, List<GrassDraw> draws)
         {
             if (m_Buffer == null) { return; }
-            int runCount = FoliageLogic.MergeVisibleRuns(m_Layout, m_Offsets, m_Counts, visibleCells, runs);
+            int runCount = FoliageLogic.MergeVisibleRuns(m_Layout, m_Offsets, m_Counts, cellLayers, runs);
             for (int i = 0; i < runCount; ++i)
             {
                 GrassDraw draw;

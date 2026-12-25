@@ -90,6 +90,7 @@ Docs/                       验收记录与证据
 | `treePreZ` | 开 | 仅全局 |
 | `castTreeMainShadows` | 开 | `TreeComponent.overrideMainShadows` / `castMainShadowsOverride` |
 | `castGrassMainShadows` | 关 | `GrassComponent.overrideMainShadows` / `castMainShadowsOverride` |
+| `grassShadowCascades` | 2，范围 1–4 | 仅全局。草只投影到最近的这几级 |
 | `grassDistanceScale` | 1 | 仅全局，乘进入 Play 时保存的 Terrain 草距离 |
 | `treeDistanceScale` | 1 | 仅全局，乘进入 Play 时保存的 Terrain 树距离 |
 | `treeBackend` | `Auto` | 树组件 `overrideBackend` / `backendOverride` |
@@ -114,7 +115,7 @@ Docs/                       验收记录与证据
 
 ### 6.1 组件
 
-`GrassComponent` 菜单名为 `HG/Foliage/Grass Component`。`numSection` 序列化默认值是 16。`BuildTerrainGrass` 会把它写成 `(heightmapResolution - 1) / 32`。`heightmapResolution - 1` 能被 32 整除时，每格恰好覆盖 32 个高度图采样；世界尺寸由 `TerrainData.size` 决定。`OnSave` 仅在空间格数量不等于 `N×N` 时重建包围盒。
+`GrassComponent` 菜单名为 `HG/Foliage/Grass Component`。`numSection` 序列化默认值是 16。`BuildTerrainGrass` 会把它写成 `(heightmapResolution - 1) / 32`。`heightmapResolution - 1` 能被 32 整除时，每格恰好覆盖 32 个高度图采样；世界尺寸由 `TerrainData.size` 决定。`UpdateTerrainGrass` 与 `OnSave` 每次都从高度图重建格盒，各向多取一个采样以覆盖着色器的双线性过滤，并计入 Terrain 的 Y 位置。
 
 进入 Play 且注册成功时，组件记下 `detailObjectDistance`，再把 Terrain 的该距离设为 0，从而停用引擎内置草。注销或注册失败时写回原距离。运行距离优先取组件覆盖值，否则取记下的距离乘 `grassDistanceScale`。
 
@@ -139,17 +140,21 @@ detail = density - base
 
 加载是异步的。页被取消或 Terrain 退出驻留时增加代次，过期回调只卸载自己的资产。撒点完成的页每帧最多上传 4 MiB，且至少放行一页。`FoliageResidency.GrassBytes` 给出当前实际占用。
 
-运行中 `detailObjectDensity` 变化只重建已驻留页的 scatter，不改烘焙文件。
+运行中 `detailObjectDensity` 或材质 `_ScaleDensity` 变化时只重建已驻留页的 scatter，不改烘焙文件。
 
 ### 6.4 撒点与绘制
 
 每页有自己的 Job 链：`GrassPageCountJob` 按格计数，`GrassPageOffsetJob` 求前缀，`GrassPageScatterJob` 撒点。`GrassPageLayout` 给出该页覆盖的纹素和格，三个 Job 与绘制只遍历这些格。
 
-`GrassElement` 为 8 字节：页内 XZ 各 16 位、绕 Y 旋转 16 位、尺寸 15 位。`Foliage.hlsl` 的 `LoadGrassInstance` 用每次绘制的 `_GrassPageTransform` 与 `_GrassSizeRange` 还原矩阵。位置向下取整，实例不会离开所属格；512 米基础层的步长约 8 毫米。高度由顶点着色器采样 `_TerrainHeightmap` 得到。每页一份 `ComputeBuffer`，绑定 `_GrassElementBuffer`。
+`GrassElement` 为 8 字节：页内 XZ 各 16 位、绕 Y 旋转 16 位、尺寸 15 位、消退层标记 1 位。`Foliage.hlsl` 的 `LoadGrassInstance` 用每次绘制的 `_GrassPageTransform` 与 `_GrassSizeRange` 还原矩阵。位置向下取整，实例不会离开所属格；512 米基础层的步长约 8 毫米。高度由顶点着色器采样 `_TerrainHeightmap` 得到。每页一份 `ComputeBuffer`，绑定 `_GrassElementBuffer`。
 
 密度缩放使用 `FoliageLogic.ScaleGrassCount`。基础层与细节页使用不同的 layer 参与哈希，避免两条层选出同一批实例。
 
-可见 run 在 `Pack` 时由 `FoliageLogic.MergeVisibleRuns` 生成一次，深度、颜色和各级联直接复用。实例区间首尾相接的可见格合成一段，可以跨行；计数为 0 的格不打断 run，被剔除且有实例的格打断 run。绘制调用 `DrawMeshInstancedProcedural`，网格和材质取 `meshes[0]`、`materials[0]`，`_InstanceOffset` 为该 run 的起点。
+页内先排全部格的常驻层，再排全部格的消退层，常驻层占比为材质的 `_ScaleDensity`。着色器的 `PerVertexFade` 让全部实例在 `_AlphaFadeness` 的 `x` 到 `x + y` 之间缩小到零，消退层另在 `z` 到 `z + w` 之间提前缩小到零。`SectionCullingJob` 输出每格到视点的最近距离，`GrassCellLayers` 据此决定该格提交两层、只提交常驻层或整格跳过。被跳过的实例在着色器中都已是零面积。
+
+可见 run 在 `Pack` 时由 `FoliageLogic.MergeVisibleRuns` 生成一次。颜色相机一份列表，由深度和颜色 Pass 共用；每个投影级联各一份。实例区间首尾相接的可见格合成一段，可以跨行；计数为 0 的格不打断 run，被剔除且有实例的格打断 run。绘制调用 `DrawMeshInstancedProcedural`，网格和材质取 `meshes[0]`、`materials[0]`，`_InstanceOffset` 为该 run 的起点。
+
+草只在颜色相机可见的格内投影。格盒按草高和光照角扩出影子范围，横向最多扩一格。`CascadeOwnsBox` 用级联球决定归属：影子碰到该级联的球，并且没有整个落在更近一级的球内，才画进该级联。
 
 Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 

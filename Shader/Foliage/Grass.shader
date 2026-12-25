@@ -81,13 +81,13 @@ Shader "Landscape/Grass"
 			objectPos = float3(instance.matrixWorld[0].w, instance.matrixWorld[1].w, instance.matrixWorld[2].w);
 			float2 sampleUV = (objectPos.xz - _TerrainPivotScaleY.xz) * rcp(_TerrainSize);
 			float4 sampledHeight = _TerrainHeightmap.SampleLevel(Global_bilinear_clamp_sampler, sampleUV, 0, 0);
-			float height = UnpackHeightmap(sampledHeight) * (_TerrainPivotScaleY.w * 2);
+			float height = _TerrainPivotScaleY.y + (UnpackHeightmap(sampledHeight) * (_TerrainPivotScaleY.w * 2));
 			worldPos.y += height;
 			objectPos.y += height;
 
 			float windFade;
 			float scaleFade;
-			PerVertexFade(objectPos, windFade, scaleFade);
+			PerVertexFade(objectPos, instance.fading, windFade, scaleFade);
 			WindInput windInput;
 			windInput.fade = windFade;
 			windInput.flutter = 1;

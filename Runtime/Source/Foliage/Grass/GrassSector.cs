@@ -14,8 +14,12 @@ namespace Landscape.FoliagePipeline
         public GrassSection[] sections;
 
         internal float4 sizeRange { get { return m_SizeRange; } }
+        // How far a blade reaches from its pivot: sideways in x, up in y.
+        internal float2 reach { get { return m_Reach; } }
 
         private float4 m_SizeRange;
+        private float2 m_Reach;
+        private float4 m_FadeDistance;
         private GrassPage m_Base;
         private GrassPage[] m_Details;
         private long m_InstanceCount;
@@ -34,6 +38,8 @@ namespace Landscape.FoliagePipeline
         {
             DetailPrototype detailPrototype = terrainData.detailPrototypes[grassIndex];
             m_SizeRange = new float4(detailPrototype.minWidth, detailPrototype.maxWidth, detailPrototype.minHeight, detailPrototype.maxHeight);
+            Bounds mesh = grass.meshes[0].bounds;
+            m_Reach = new float2(math.max(math.cmax(math.abs(((float3)mesh.min).xz)), math.cmax(math.abs(((float3)mesh.max).xz))) * m_SizeRange.y, mesh.max.y * m_SizeRange.w);
             int resolution = terrainData.detailResolution;
             float2 origin = new float2(terrainPosition.x, terrainPosition.z);
             float2 pixelSize = new float2(terrainData.size.x / resolution, terrainData.size.z / resolution);
@@ -104,25 +110,29 @@ namespace Landscape.FoliagePipeline
             return m_Details != null && m_Details[pageX * FoliageAssetCodec.PageAxis + pageY].IsKnownEmpty;
         }
 
+        // The material decides how much of the grass fades early, so its share is part of the scatter.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void SetDensityScale(in float scale)
+        internal void UpdatePages(in float densityScale)
         {
-            m_Base.SetDensityScale(scale);
-            for (int i = 0; i < m_Details.Length; ++i) { m_Details[i].SetDensityScale(scale); }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void CommitPages()
-        {
+            if (m_ForwardPass < 0) { return; }
+            Material material = grass.materials[0];
+            m_FadeDistance = material.GetVector(GrassShaderID.FadeDistance);
+            GrassDensity density = new GrassDensity(densityScale, material.GetFloat(GrassShaderID.FadeDensity));
+            m_Base.SetDensity(density);
             m_Base.Commit();
-            for (int i = 0; i < m_Details.Length; ++i) { m_Details[i].Commit(); }
+            for (int i = 0; i < m_Details.Length; ++i)
+            {
+                m_Details[i].SetDensity(density);
+                m_Details[i].Commit();
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void AppendDraws(byte[] visibleCells, DrawRun[] runs, List<GrassDraw> draws)
+        internal void AppendDraws(float[] cellDistances, byte[] cellLayers, DrawRun[] runs, List<GrassDraw> draws)
         {
-            m_Base.AppendDraws(visibleCells, runs, draws);
-            for (int i = 0; i < m_Details.Length; ++i) { m_Details[i].AppendDraws(visibleCells, runs, draws); }
+            for (int i = 0; i < cellLayers.Length; ++i) { cellLayers[i] = FoliageLogic.GrassCellLayers(cellDistances[i], m_FadeDistance); }
+            m_Base.AppendDraws(cellLayers, runs, draws);
+            for (int i = 0; i < m_Details.Length; ++i) { m_Details[i].AppendDraws(cellLayers, runs, draws); }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -197,13 +197,12 @@ namespace Landscape.FoliagePipeline.Editor
                 grassComponent.terrain = terrain;
                 grassComponent.terrainData = terrainData;
                 grassComponent.numSection = (terrainData.heightmapResolution - 1) / 32;
-                grassComponent.OnSave();
 
                 grassComponent.grassSectors = new GrassSector[terrainData.detailPrototypes.Length];
 
                 for (int index = 0; index < terrainData.detailPrototypes.Length; ++index)
                 {
-                    grassComponent.grassSectors[index] = new GrassSector(grassComponent.boundSector.sections.Length);
+                    grassComponent.grassSectors[index] = new GrassSector(grassComponent.numSection * grassComponent.numSection);
                     grassComponent.grassSectors[index].grassIndex = index;
 
                     DetailPrototype detailPrototype = terrainData.detailPrototypes[index];
@@ -232,7 +231,7 @@ namespace Landscape.FoliagePipeline.Editor
                     }
                     grassComponent.grassSectors[index].grass = new FoliageMesh(meshes.ToArray(), materials.ToArray(), lodInfos);
 
-                    for (int k = 0; k < grassComponent.boundSector.sections.Length; ++k)
+                    for (int k = 0; k < grassComponent.grassSectors[index].sections.Length; ++k)
                     {
                         grassComponent.grassSectors[index].sections[k] = new GrassSection();
                     }
@@ -329,8 +328,7 @@ namespace Landscape.FoliagePipeline.Editor
             for (int i = 0; i < bakedGrass.Count; ++i)
             {
                 GrassComponent grassComponent = bakedGrass[i];
-                grassComponent.terrain = grassComponent.GetComponent<Terrain>();
-                grassComponent.terrainData = grassComponent.terrain.terrainData;
+                grassComponent.OnSave();
                 int[][] speciesCounts = bakedCounts[i];
                 for (int species = 0; species < speciesCounts.Length; ++species)
                 {

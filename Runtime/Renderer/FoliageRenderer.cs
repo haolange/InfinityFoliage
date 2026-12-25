@@ -42,6 +42,7 @@ namespace Landscape.FoliagePipeline
         public bool treePreZ = true;
         public bool castTreeMainShadows = true;
         public bool castGrassMainShadows = false;
+        [Range(1, 4)] public int grassShadowCascades = 2;
         [Min(0f)] public float grassDistanceScale = 1f;
         [Min(0f)] public float treeDistanceScale = 1f;
 
@@ -86,6 +87,8 @@ namespace Landscape.FoliagePipeline
         internal int renderId;
         internal bool prepared;
         internal Plane[][] shadowPlanes;
+        internal float4x4 shadowSpheres;
+        internal float3 lightDirection;
         internal readonly List<FoliageComponent> visibleComponents = new List<FoliageComponent>(16);
 
         internal void Initialize()
@@ -232,6 +235,9 @@ namespace Landscape.FoliagePipeline
                 view.shadowPlanes = (FrustumPlane*)shadowPlanes.GetUnsafeReadOnlyPtr();
                 if (foliage.shadowPlanes != null)
                 {
+                    view.shadowCascades = foliage.shadowPlanes.Length;
+                    view.shadowSpheres = foliage.shadowSpheres;
+                    view.lightDirection = foliage.lightDirection;
                     for (int cascade = 0; cascade < foliage.shadowPlanes.Length; ++cascade)
                     {
                         Plane[] source = foliage.shadowPlanes[cascade];
@@ -414,6 +420,7 @@ namespace Landscape.FoliagePipeline
             ShadowSliceData[] slices = new ShadowSliceData[cascadeCount];
             Plane[][] planes = new Plane[cascadeCount][];
             Vector4[] biases = new Vector4[cascadeCount];
+            float4x4 spheres = default;
             for (int cascade = 0; cascade < cascadeCount; ++cascade)
             {
                 if (ownsShadowAtlas)
@@ -430,6 +437,7 @@ namespace Landscape.FoliagePipeline
                     planes[cascade] = new Plane[split.cullingPlaneCount];
                     for (int i = 0; i < planes[cascade].Length; ++i) { planes[cascade][i] = split.GetCullingPlane(i); }
                 }
+                spheres[cascade] = slices[cascade].splitData.cullingSphere;
                 biases[cascade] = ShadowUtils.GetShadowBias(ref light, lightIndex, shadowData, slices[cascade].projectionMatrix, resolution);
             }
             TextureHandle shadowTexture = resourceData.mainShadowsTexture;
@@ -447,6 +455,8 @@ namespace Landscape.FoliagePipeline
                 passData.foliage = frameData.GetOrCreate<FoliageCameraData>();
                 passData.foliage.Initialize();
                 passData.foliage.shadowPlanes = planes;
+                passData.foliage.shadowSpheres = spheres;
+                passData.foliage.lightDirection = light.light.transform.forward;
                 passData.shadow = shadowTexture;
                 passData.slices = slices;
                 passData.biases = biases;

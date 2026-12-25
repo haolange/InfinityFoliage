@@ -39,6 +39,7 @@ TreeInstance LoadTreeInstance(uint instanceId)
 
 struct GrassInstance
 {
+    bool fading;
     float4x4 matrixWorld;
 };
 
@@ -47,7 +48,7 @@ float4 _GrassPageTransform; // page corner in xy, size of one position step in z
 float4 _GrassSizeRange;     // width range in xy, height range in zw
 StructuredBuffer<uint2> _GrassElementBuffer;
 
-// Element: page position in x (16 bits per axis); yaw in bits 0-15 and size in bits 16-30 of y.
+// Element: page position in x (16 bits per axis); yaw in bits 0-15, size in bits 16-30 and the fading layer in bit 31 of y.
 GrassInstance LoadGrassInstance(uint instanceId)
 {
     uint2 element = _GrassElementBuffer[instanceId + _InstanceOffset];
@@ -59,6 +60,7 @@ GrassInstance LoadGrassInstance(uint instanceId)
     sincos((element.y & 0xffffu) * (TWO_PI / 65536.0), sine, cosine);
 
     GrassInstance instance;
+    instance.fading = (element.y >> 31) != 0;
     instance.matrixWorld = float4x4(
         cosine * width, 0.0, sine * width, pivot.x,
         0.0, height, 0.0, 0.0,

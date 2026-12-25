@@ -62,17 +62,20 @@ namespace Landscape.FoliagePipeline
             return CellIndex(x, y, numSection);
         }
 
-        // Covers exactly the instances of the page's visible cells. Offsets are packed, so empty cells never split a run.
+        // Bit 0 of a cell's layers selects its lasting instances and bit 1 its fading ones. Runs cover exactly those;
+        // offsets are packed, so empty cells never split a run.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int MergeVisibleRuns(in GrassPageLayout page, int[] offsets, int[] counts, byte[] visibleCells, DrawRun[] runs)
+        public static int MergeVisibleRuns(in GrassPageLayout page, int[] offsets, int[] counts, byte[] cellLayers, DrawRun[] runs)
         {
             int runCount = 0;
             int end = -1;
+            int cellCount = page.cellCount;
             for (int i = 0; i < counts.Length; ++i)
             {
                 if (counts[i] == 0) { continue; }
-                int2 cell = page.Cell(i);
-                if (visibleCells[CellIndex(cell.x, cell.y, page.numSection)] == 0) { continue; }
+                int layer = i / cellCount;
+                int2 cell = page.Cell(i - (layer * cellCount));
+                if ((cellLayers[CellIndex(cell.x, cell.y, page.numSection)] & (1 << layer)) == 0) { continue; }
                 if (offsets[i] != end)
                 {
                     runs[runCount].start = offsets[i];
@@ -83,6 +86,27 @@ namespace Landscape.FoliagePipeline
                 end = offsets[i] + counts[i];
             }
             return runCount;
+        }
+
+        // Matches PerVertexFade: past x + y nothing is left to draw, past z + w only the lasting layer is.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static byte GrassCellLayers(in float distance, in float4 fadeDistance)
+        {
+            if (distance >= fadeDistance.x + fadeDistance.y) { return 0; }
+            return (byte)(distance >= fadeDistance.z + fadeDistance.w ? 1 : 3);
+        }
+
+        // Receivers sample the first cascade whose sphere holds them. A caster box matters to a cascade when its shadow
+        // reaches that sphere and does not lie wholly inside a nearer one.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool CascadeOwnsBox(in Aabb box, in float4x4 spheres, in int cascade)
+        {
+            if (math.lengthsq(math.max(math.abs(spheres[cascade].xyz - box.center) - box.extents, 0f)) > spheres[cascade].w * spheres[cascade].w) { return false; }
+            for (int i = 0; i < cascade; ++i)
+            {
+                if (math.lengthsq(math.abs(spheres[i].xyz - box.center) + box.extents) <= spheres[i].w * spheres[i].w) { return false; }
+            }
+            return true;
         }
 
         public const float DistanceFadeSnap = 0.02f;

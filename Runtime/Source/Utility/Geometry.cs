@@ -130,55 +130,6 @@ namespace Landscape.FoliagePipeline
         }
     }
 
-#if UNITY_EDITOR
-    public class TerrainTexture
-    {
-        public Texture2D HeightMap;
-
-        public TerrainTexture(int TextureSize)
-        {
-            HeightMap = new Texture2D(TextureSize, TextureSize, TextureFormat.R16, false, true);
-        }
-
-        public void TerrainDataToHeightmap(TerrainData InTerrainData)
-        {
-            if (HeightMap.width != 0)
-                HeightmapLoader.TerrainDataToTexture(HeightMap, InTerrainData);
-        }
-
-        public void Release()
-        {
-            UnityEngine.Object.DestroyImmediate(HeightMap);
-        }
-    }
-#endif
-
-    public static class HeightmapLoader
-    {
-        public static void TerrainDataToTexture(Texture2D SourceHeightMap, TerrainData DescTerrainData)
-        {
-#if UNITY_EDITOR
-            Undo.RegisterCompleteObjectUndo(SourceHeightMap, "CopyTerrainDataToTexture");
-#endif
-
-            int TextureSize = SourceHeightMap.width;
-            Color[] HeightData = new Color[TextureSize * TextureSize];
-            for (int x = 0; x <= TextureSize - 1; ++x)
-            {
-                for (int y = 0; y <= TextureSize - 1; ++y)
-                {
-                    HeightData[x * TextureSize + y].r = DescTerrainData.GetHeight(y, (TextureSize - 1) - x) / DescTerrainData.heightmapScale.y;
-                    HeightData[x * TextureSize + y].g = DescTerrainData.GetHeight(y, (TextureSize - 1) - x) / DescTerrainData.heightmapScale.y;
-                    HeightData[x * TextureSize + y].b = DescTerrainData.GetHeight(y, (TextureSize - 1) - x) / DescTerrainData.heightmapScale.y;
-                    HeightData[x * TextureSize + y].a = 1;
-                }
-            }
-
-            SourceHeightMap.SetPixels(HeightData, 0);
-            SourceHeightMap.Apply();
-        }
-    }
-
     public static class Geometry
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

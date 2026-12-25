@@ -36,6 +36,9 @@ namespace Landscape.FoliagePipeline
         internal int renderId;
         internal FrustumPlane* shadowPlanes;
         internal int4 shadowPlaneCounts;
+        internal int shadowCascades;
+        internal float4x4 shadowSpheres;
+        internal float3 lightDirection;
 
         public bool isShadow
         {

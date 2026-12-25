@@ -106,6 +106,26 @@ namespace Landscape.FoliagePipeline
         }
     }
 
+    // 16.16 shares: how much of the baked density is placed, and how much of that lasts to the full draw distance.
+    public struct GrassDensity
+    {
+        public int2 share;
+
+        public GrassDensity(in float placed, in float lasting)
+        {
+            share = (int2)((new float2(placed, lasting) * 65536f) + 0.5f);
+        }
+
+        // Returns the texel's instances as (lasting, fading).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int2 Split(in GrassPageLayout page, in byte density, in int x, in int y)
+        {
+            int placed = FoliageLogic.ScaleGrassCount(density, share.x, x, y, page.grassIndex, page.layer);
+            int lasting = FoliageLogic.ScaleGrassCount((byte)placed, share.y, x, y, page.grassIndex, page.layer + 2);
+            return new int2(lasting, placed - lasting);
+        }
+    }
+
     [BurstCompile]
     public struct GrassPageCountJob : IJobParallelFor
     {
@@ -113,26 +133,26 @@ namespace Landscape.FoliagePipeline
         public GrassPageLayout page;
 
         [ReadOnly]
-        public int scaleQ;
+        public GrassDensity scale;
 
         [ReadOnly]
         public NativeArray<byte> density;
 
+        // One entry per cell for the lasting layer, then one per cell for the fading layer.
         [WriteOnly]
+        [NativeDisableParallelForRestriction]
         public NativeArray<int> counts;
 
         public void Execute(int index)
         {
             int4 texels = page.CellTexels(page.Cell(index));
-            int count = 0;
+            int2 count = 0;
             for (int y = texels.y; y < texels.w; ++y)
             {
-                for (int x = texels.x; x < texels.z; ++x)
-                {
-                    count += FoliageLogic.ScaleGrassCount(density[page.Texel(x, y)], scaleQ, x, y, page.grassIndex, page.layer);
-                }
+                for (int x = texels.x; x < texels.z; ++x) { count += scale.Split(page, density[page.Texel(x, y)], x, y); }
             }
-            counts[index] = count;
+            counts[index] = count.x;
+            counts[index + page.cellCount] = count.y;
         }
     }
 
@@ -163,7 +183,7 @@ namespace Landscape.FoliagePipeline
         public GrassPageLayout page;
 
         [ReadOnly]
-        public int scaleQ;
+        public GrassDensity scale;
 
         [ReadOnly]
         public float2 pixelSize;
@@ -187,22 +207,23 @@ namespace Landscape.FoliagePipeline
             int section = FoliageLogic.CellIndex(cell.x, cell.y, page.numSection);
             float uniqueValue = 1.0f + (randomFloat((float)(section + 1 + (page.grassIndex * 997) + (page.layer * 131))) * 15.0f);
             float2 pageScale = 1f / (float2)(page.texels.zw - page.texels.xy);
-            int destination = offsets[index];
+            int2 destination = new int2(offsets[index], offsets[index + page.cellCount]);
 
             for (int y = texels.y; y < texels.w; ++y)
             {
                 for (int x = texels.x; x < texels.z; ++x)
                 {
-                    int instances = FoliageLogic.ScaleGrassCount(density[page.Texel(x, y)], scaleQ, x, y, page.grassIndex, page.layer);
+                    int2 instances = scale.Split(page, density[page.Texel(x, y)], x, y);
                     float2 texel = new float2(x - page.texels.x, y - page.texels.y);
                     float2 position = terrainOrigin + (new float2(x, y) * pixelSize);
-                    for (int j = 0; j < instances; ++j)
+                    for (int j = 0; j < instances.x + instances.y; ++j)
                     {
                         float multiplier = (j + 1) * uniqueValue;
                         float2 jitter = randomFloat2(position * multiplier);
                         float2 pivot = position + (jitter * pixelSize);
-                        elements[destination] = new GrassElement((texel + jitter) * pageScale, randomFloat(pivot.x), randomFloat((pivot.x + pivot.y) * multiplier));
-                        ++destination;
+                        int layer = j < instances.x ? 0 : 1;
+                        elements[destination[layer]] = new GrassElement((texel + jitter) * pageScale, randomFloat(pivot.x), randomFloat((pivot.x + pivot.y) * multiplier), layer == 1);
+                        ++destination[layer];
                     }
                 }
             }
@@ -290,24 +311,24 @@ namespace Landscape.FoliagePipeline
         [NativeDisableUnsafePtrRestriction]
         public BoundSection* sectionBounds;
 
+        // Distance to the nearest point of each cell, or infinity for a culled one.
         [WriteOnly]
-        public NativeArray<byte> visibleMap;
+        public NativeArray<float> viewDistances;
 
         public void Execute(int index)
         {
-            int visible = 1;
-            float2 distRadius = new float2(0, 0);
-            ref BoundSection sectionBound = ref sectionBounds[index];
+            bool visible = true;
+            ref Aabb box = ref sectionBounds[index].boundBox;
 
             for (int i = 0; i < 6; ++i)
             {
                 ref FrustumPlane plane = ref planes[i];
-                distRadius.x = math.dot(plane.normalDist.xyz, sectionBound.boundBox.center) + plane.normalDist.w;
-                distRadius.y = math.dot(math.abs(plane.normalDist.xyz), sectionBound.boundBox.extents);
-                visible = math.select(visible, 0, distRadius.x + distRadius.y < 0);
+                visible &= math.dot(plane.normalDist.xyz, box.center) + plane.normalDist.w + math.dot(math.abs(plane.normalDist.xyz), box.extents) >= 0f;
             }
-            float4 boundPivot = new float4(sectionBound.boundBox.center.x, sectionBound.boundBox.center.y + sectionBound.boundBox.extents.y, sectionBound.boundBox.center.z, 1);
-            visibleMap[index] = (byte)math.select(visible, 0, math.distance(viewOrigin.xyz, boundPivot.xyz) > cullDistance);
+            float3 top = box.center + new float3(0f, box.extents.y, 0f);
+            visible &= math.distance(viewOrigin.xyz, top) <= cullDistance;
+            float3 outside = math.max(math.abs(viewOrigin.xyz - box.center) - box.extents, 0f);
+            viewDistances[index] = visible ? math.length(outside) : float.PositiveInfinity;
         }
     }
 
