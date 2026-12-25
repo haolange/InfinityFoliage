@@ -93,15 +93,9 @@ namespace Landscape.FoliagePipeline
                     }
                     GrassDensityPage page = FoliageAssetCodec.CreateGrassPage(2, resolution, numSection, pageX, pageY, detailDensity);
                     GrassDensityPage restored = FoliageAssetCodec.DecodeGrass(FoliageAssetCodec.EncodeGrass(page), 2, resolution, numSection, pageX, pageY);
-                    int offset = 0;
-                    for (int i = 0; i < restored.cellIndices.Length; ++i)
-                    {
-                        if (restored.cellOffsets[i] != offset) { Fail("detail page offsets must be page-local packed prefixes"); }
-                        offset += restored.cellCounts[i];
-                    }
                     int densityTotal = 0;
                     for (int i = 0; i < restored.density.Length; ++i) { densityTotal += restored.density[i]; }
-                    if (densityTotal != offset) { Fail("detail page cell counts must match density"); }
+                    if (densityTotal != restored.instanceCount) { Fail("detail page instance count must match density"); }
                     for (int y = 0; y < 2; ++y)
                     {
                         for (int x = 0; x < 2; ++x)

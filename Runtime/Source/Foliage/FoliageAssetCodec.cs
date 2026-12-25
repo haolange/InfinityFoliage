@@ -17,9 +17,7 @@ namespace Landscape.FoliagePipeline
         public int yStart;
         public int width;
         public int height;
-        public int[] cellIndices;
-        public int[] cellOffsets;
-        public int[] cellCounts;
+        public int instanceCount;
         public byte[] density;
     }
 
@@ -27,11 +25,10 @@ namespace Landscape.FoliagePipeline
     {
         public const int PageAxis = 4;
         public const int BaseDivisor = 8;
-        private const int Magic = 0x474C4F46;
-        private const int Version = 1;
-        private const int GrassKind = 1;
-        private const int TreeKind = 2;
-        private const int ManifestKind = 3;
+        private const int GrassKind = 0x53524746; // FGRS
+        private const int GrassLayout = (PageAxis << 16) | BaseDivisor;
+        private const int TreeKind = 0x45525446; // FTRE
+        private const int TreeLayout = 36;
         private const int MaxPayload = 64 * 1024 * 1024;
 
         public static string TerrainPath(string assetKey)
@@ -82,19 +79,8 @@ namespace Landscape.FoliagePipeline
             int height = yEnd - yStart;
             if (density.Length != width * height) { throw new InvalidDataException("Grass density page size does not match its Terrain."); }
 
-            int[] counts = new int[numSection * numSection];
-            for (int y = 0; y < height; ++y)
-            {
-                int cellY = ((yStart + y) * numSection) / resolution;
-                for (int x = 0; x < width; ++x)
-                {
-                    int cellX = ((xStart + x) * numSection) / resolution;
-                    counts[(cellX * numSection) + cellY] += density[(y * width) + x];
-                }
-            }
-
-            int occupied = 0;
-            for (int i = 0; i < counts.Length; ++i) { if (counts[i] > 0) { ++occupied; } }
+            int instanceCount = 0;
+            for (int i = 0; i < density.Length; ++i) { instanceCount += density[i]; }
             GrassDensityPage page = new GrassDensityPage();
             page.grassIndex = grassIndex;
             page.resolution = resolution;
@@ -105,54 +91,33 @@ namespace Landscape.FoliagePipeline
             page.yStart = yStart;
             page.width = width;
             page.height = height;
+            page.instanceCount = instanceCount;
             page.density = density;
-            page.cellIndices = new int[occupied];
-            page.cellOffsets = new int[occupied];
-            page.cellCounts = new int[occupied];
-            int cursor = 0;
-            int offset = 0;
-            for (int i = 0; i < counts.Length; ++i)
-            {
-                if (counts[i] == 0) { continue; }
-                page.cellIndices[cursor] = i;
-                page.cellOffsets[cursor] = offset;
-                page.cellCounts[cursor] = counts[i];
-                offset += counts[i];
-                ++cursor;
-            }
             return page;
         }
 
         public static byte[] EncodeGrass(GrassDensityPage page)
         {
             if (page == null) { throw new ArgumentNullException(nameof(page)); }
-            GrassDensityPage checkedPage = CreateGrassPage(page.grassIndex, page.resolution, page.numSection, page.pageX, page.pageY, page.density);
             using (MemoryStream payload = new MemoryStream())
             {
                 using (BinaryWriter writer = new BinaryWriter(payload, System.Text.Encoding.UTF8, true))
                 {
-                    writer.Write(checkedPage.grassIndex);
-                    writer.Write(checkedPage.resolution);
-                    writer.Write(checkedPage.numSection);
-                    writer.Write(checkedPage.pageX);
-                    writer.Write(checkedPage.pageY);
-                    writer.Write(checkedPage.cellIndices.Length);
-                    for (int i = 0; i < checkedPage.cellIndices.Length; ++i)
-                    {
-                        writer.Write(checkedPage.cellIndices[i]);
-                        writer.Write(checkedPage.cellOffsets[i]);
-                        writer.Write(checkedPage.cellCounts[i]);
-                    }
-                    writer.Write(checkedPage.density.Length);
-                    writer.Write(checkedPage.density);
+                    writer.Write(page.grassIndex);
+                    writer.Write(page.resolution);
+                    writer.Write(page.numSection);
+                    writer.Write(page.pageX);
+                    writer.Write(page.pageY);
+                    writer.Write(page.density.Length);
+                    writer.Write(page.density);
                 }
-                return Pack(GrassKind, payload.ToArray());
+                return Pack(GrassKind, GrassLayout, payload.ToArray());
             }
         }
 
         public static GrassDensityPage DecodeGrass(byte[] bytes, in int expectedGrassIndex, in int expectedResolution, in int expectedSections, in int expectedPageX, in int expectedPageY)
         {
-            using (BinaryReader reader = OpenPayload(bytes, GrassKind))
+            using (BinaryReader reader = OpenPayload(bytes, GrassKind, GrassLayout))
             {
                 int grassIndex = reader.ReadInt32();
                 int resolution = reader.ReadInt32();
@@ -163,32 +128,11 @@ namespace Landscape.FoliagePipeline
                 {
                     throw new InvalidDataException("Grass page does not match the baked Terrain.");
                 }
-                int count = reader.ReadInt32();
-                if (count < 0 || count > numSection * numSection) { throw new InvalidDataException("Invalid grass page cell count."); }
-                int[] indices = new int[count];
-                int[] offsets = new int[count];
-                int[] counts = new int[count];
-                for (int i = 0; i < count; ++i)
-                {
-                    indices[i] = reader.ReadInt32();
-                    offsets[i] = reader.ReadInt32();
-                    counts[i] = reader.ReadInt32();
-                }
                 int length = reader.ReadInt32();
                 if (length < 0 || length > MaxPayload) { throw new InvalidDataException("Invalid grass page length."); }
                 byte[] density = reader.ReadBytes(length);
                 GrassDensityPage page = CreateGrassPage(grassIndex, resolution, numSection, pageX, pageY, density);
-                if (reader.BaseStream.Position != reader.BaseStream.Length || count != page.cellIndices.Length)
-                {
-                    throw new InvalidDataException("Invalid grass page payload.");
-                }
-                for (int i = 0; i < count; ++i)
-                {
-                    if (indices[i] != page.cellIndices[i] || offsets[i] != page.cellOffsets[i] || counts[i] != page.cellCounts[i])
-                    {
-                        throw new InvalidDataException("Grass page cell offsets are corrupt.");
-                    }
-                }
+                if (reader.BaseStream.Position != reader.BaseStream.Length) { throw new InvalidDataException("Grass page has trailing data."); }
                 return page;
             }
         }
@@ -210,13 +154,13 @@ namespace Landscape.FoliagePipeline
                         writer.Write(value.scale.x); writer.Write(value.scale.y); writer.Write(value.scale.z);
                     }
                 }
-                return Pack(TreeKind, payload.ToArray());
+                return Pack(TreeKind, TreeLayout, payload.ToArray());
             }
         }
 
         public static List<InstanceTransform> DecodeTree(byte[] bytes, in int expectedTreeIndex)
         {
-            using (BinaryReader reader = OpenPayload(bytes, TreeKind))
+            using (BinaryReader reader = OpenPayload(bytes, TreeKind, TreeLayout))
             {
                 if (reader.ReadInt32() != expectedTreeIndex) { throw new InvalidDataException("Tree asset species does not match the Terrain."); }
                 int count = reader.ReadInt32();
@@ -234,41 +178,14 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        public static byte[] EncodeManifest(List<string> paths)
-        {
-            using (MemoryStream payload = new MemoryStream())
-            {
-                using (BinaryWriter writer = new BinaryWriter(payload, System.Text.Encoding.UTF8, true))
-                {
-                    writer.Write(paths.Count);
-                    for (int i = 0; i < paths.Count; ++i) { writer.Write(paths[i]); }
-                }
-                return Pack(ManifestKind, payload.ToArray());
-            }
-        }
-
-        public static List<string> DecodeManifest(byte[] bytes)
-        {
-            using (BinaryReader reader = OpenPayload(bytes, ManifestKind))
-            {
-                int count = reader.ReadInt32();
-                if (count < 0 || count > 4096) { throw new InvalidDataException("Invalid foliage manifest."); }
-                List<string> paths = new List<string>(count);
-                for (int i = 0; i < count; ++i) { paths.Add(reader.ReadString()); }
-                if (reader.BaseStream.Position != reader.BaseStream.Length) { throw new InvalidDataException("Foliage manifest has trailing data."); }
-                return paths;
-            }
-        }
-
-        private static byte[] Pack(in int kind, byte[] payload)
+        private static byte[] Pack(in int kind, in int layout, byte[] payload)
         {
             using (MemoryStream output = new MemoryStream())
             {
                 using (BinaryWriter writer = new BinaryWriter(output, System.Text.Encoding.UTF8, true))
                 {
-                    writer.Write(Magic);
-                    writer.Write(Version);
                     writer.Write(kind);
+                    writer.Write(layout);
                     writer.Write(payload.Length);
                     writer.Write(Hash(payload));
                     using (DeflateStream compressed = new DeflateStream(output, CompressionLevel.Optimal, true))
@@ -280,15 +197,15 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        private static BinaryReader OpenPayload(byte[] bytes, in int kind)
+        private static BinaryReader OpenPayload(byte[] bytes, in int kind, in int layout)
         {
             if (bytes == null) { throw new ArgumentNullException(nameof(bytes)); }
             using (MemoryStream input = new MemoryStream(bytes, false))
             using (BinaryReader reader = new BinaryReader(input))
             {
-                if (reader.ReadInt32() != Magic || reader.ReadInt32() != Version || reader.ReadInt32() != kind)
+                if (reader.ReadInt32() != kind || reader.ReadInt32() != layout)
                 {
-                    throw new InvalidDataException("Foliage asset format is not current; rebake this Terrain.");
+                    throw new InvalidDataException("Foliage asset does not match this package; rebake this Terrain.");
                 }
                 int length = reader.ReadInt32();
                 uint expectedHash = reader.ReadUInt32();

@@ -32,7 +32,7 @@ git 分支只在用户明确要求，或当前明确处于 Worktree 模式时创
 
 草页 scatter 使用页私有 `JobHandle`。未完成时继续使用旧缓冲，首次无缓冲则跳过该页。scatter 不进入 Pass 共享的 `taskHandles`。
 
-草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式、页轴和版本保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`、`Version`。细节页预算按 prefab 实体标识计数，`grassIndex` 只表示单个 Terrain 的细节层序号。`GetDetailLayer` 按 `[y, x]` 读取。
+草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式和页轴保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`。细节页预算按 prefab 实体标识计数，`grassIndex` 只表示单个 Terrain 的细节层序号。`GetDetailLayer` 按 `[y, x]` 读取。
 
 树的运行数据是 Morton 排序后的候选流和 `{offset, count}` 格段。可见性中间表示宽 64。CPU 以 `DrawMeshInstancedProcedural` 提交已知计数，不分配 indirect 参数。GPU 以掩码、计数、前缀和、压缩写入索引与参数，再 `DrawMeshInstancedIndirect`。正常帧不读回数量来决定是否绘制。
 
@@ -81,6 +81,7 @@ Job 字段在赋值块中写入。
 
 - 未经明确要求，把截图、录屏、Game 画面、渲染对照图及其 `.meta` 加入 Git、Git LFS 或推送到远端。验证结论写入 `Docs/DELIVERY.md`；临时媒体放在仓库外，验证结束后删除。
 - 为绕过体积限制而转换或压缩上述媒体。
+- 给资产加版本号，或保留旧格式的读取分支。结构变化后重新 Bake。
 - 新增 `DESIGN.md`，或用界面规范条款重写本包结构。
 - 为类型名添加 `F` 前缀，或用 `FormerlySerializedAs` 迁移类型名。风参数上已经存在的字段别名除外。
 - 让场景再保存整张密度图，或让全图缓冲与流式页同时成为运行路径。

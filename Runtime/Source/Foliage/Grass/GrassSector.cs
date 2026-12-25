@@ -133,7 +133,7 @@ namespace Landscape.FoliagePipeline
                     try
                     {
                         m_Density = FoliageAssetCodec.DecodeGrass(asset.bytes, m_Owner.grassIndex, m_Resolution, m_NumSection, m_PageX, m_PageY);
-                        m_KnownEmpty = m_Density.cellIndices.Length == 0;
+                        m_KnownEmpty = m_Density.instanceCount == 0;
                         StartBuild(m_DesiredScale);
                     }
                     catch (Exception exception)

@@ -57,8 +57,7 @@ namespace Landscape.FoliagePipeline.Editor
         private class BatchPlan
         {
             public List<RootPlan> roots = new List<RootPlan>();
-            public List<FileChange> payloads = new List<FileChange>();
-            public List<FileChange> manifests = new List<FileChange>();
+            public List<FileChange> changes = new List<FileChange>();
             public List<string> obsolete = new List<string>();
             public List<string> createdDirectories = new List<string>();
         }
@@ -85,9 +84,7 @@ namespace Landscape.FoliagePipeline.Editor
             if (requests.Count == 0) { return; }
 
             BatchPlan plan = BuildPlan(requests);
-            List<FileChange> changes = new List<FileChange>(plan.payloads.Count + plan.manifests.Count);
-            changes.AddRange(plan.payloads);
-            changes.AddRange(plan.manifests);
+            List<FileChange> changes = plan.changes;
             string transaction = Guid.NewGuid().ToString("N");
             try
             {
@@ -168,22 +165,7 @@ namespace Landscape.FoliagePipeline.Editor
             for (int i = 0; i < plan.roots.Count; ++i)
             {
                 RootPlan root = plan.roots[i];
-                string manifestPath = Path.Combine(root.root, "index.bytes");
-                List<string> previous = File.Exists(manifestPath)
-                    ? FoliageAssetCodec.DecodeManifest(File.ReadAllBytes(manifestPath))
-                    : new List<string>();
-                HashSet<string> previousNames = new HashSet<string>(StringComparer.Ordinal);
                 HashSet<string> current = new HashSet<string>(StringComparer.Ordinal);
-                for (int j = 0; j < previous.Count; ++j)
-                {
-                    string name = previous[j];
-                    if (!SafeName(name)) { throw new InvalidDataException("Invalid path in foliage asset index."); }
-                    if (!previousNames.Add(name)) { throw new InvalidDataException("Duplicate foliage asset in index."); }
-                    bool replacing = false;
-                    foreach (string category in root.categories) { replacing |= name.StartsWith(category, StringComparison.Ordinal); }
-                    if (!replacing) { current.Add(name); }
-                }
-
                 for (int j = 0; j < root.requests.Count; ++j)
                 {
                     Request request = root.requests[j];
@@ -191,13 +173,10 @@ namespace Landscape.FoliagePipeline.Editor
                     {
                         Entry entry = request.entries[k];
                         if (!current.Add(entry.name)) { throw new InvalidDataException("Duplicate generated foliage asset name."); }
-                        AddChanged(plan.payloads, Path.Combine(root.root, entry.name + ".bytes"), entry.bytes);
+                        AddChanged(plan.changes, Path.Combine(root.root, entry.name + ".bytes"), entry.bytes);
                     }
                 }
 
-                List<string> names = new List<string>(current);
-                names.Sort(StringComparer.Ordinal);
-                AddChanged(plan.manifests, manifestPath, FoliageAssetCodec.EncodeManifest(names));
                 if (!Directory.Exists(root.root)) { continue; }
                 foreach (string category in root.categories)
                 {

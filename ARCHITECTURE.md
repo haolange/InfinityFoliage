@@ -230,16 +230,15 @@ clip(alpha > 0.0 ? alpha - _AlphaThreshold : -1.0)
 
 编辑器把流式文件写到 `Assets/Generated/Foliage/Resources/{assetKey}/`。`assetKey` 由已保存场景的 GUID 与 Terrain 对象标识组成。场景未保存时不能生成键。
 
-`FoliageAssetCodec` 容器魔数为 `0x474C4F46`，版本为 1。种类值：草页 1，树候选 2，清单 3。载荷经 Deflate 压缩。文件名：
+`FoliageAssetCodec` 的文件头写资产类型标识和结构参数：草为 `PageAxis` 与 `BaseDivisor`，树为单条记录的字节数。资产没有版本号，结构变化后重新 Bake。载荷经 Deflate 压缩并带校验。文件名：
 
 ```text
 grass_{grassIndex}_base.bytes
 grass_{grassIndex}_page_{pageX}_{pageY}.bytes
 tree_{treeIndex}.bytes
-index.bytes
 ```
 
-运行时用去掉扩展名的 Resources 路径加载。版本或键不匹配时拒绝该资产。
+运行时用去掉扩展名的 Resources 路径加载。类型、结构参数或 Terrain 不匹配时拒绝该资产，并提示重新 Bake。目录本身就是资产清单，不另存索引文件。
 
 `FoliageAssetWriter.CommitBatch` 先把新内容写入临时文件，再用替换进入目标路径，成功后刷新导入并删除本类别中不再引用的旧文件。失败时按事务回滚。草的格计数在提交成功之后写入场景内存。树的候选编码在写盘前完成，场景在提交成功后只保留资产键。
 
