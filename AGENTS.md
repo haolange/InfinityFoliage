@@ -32,7 +32,7 @@ git 分支只在用户明确要求，或当前明确处于 Worktree 模式时创
 
 草页 scatter 使用页私有 `JobHandle`。未完成时继续使用旧缓冲，首次无缓冲则跳过该页。scatter 不进入 Pass 共享的 `taskHandles`。
 
-草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式和页轴保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`。细节页预算按 prefab 实体标识计数，`grassIndex` 只表示单个 Terrain 的细节层序号。`GetDetailLayer` 按 `[y, x]` 读取。
+草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式和页轴保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`。`grassMemoryBudget` 是跨 Terrain 和草种的全局字节预算，基础层始终保留，细节页的取舍只在 `FoliageResidency` 决定。`GetDetailLayer` 按 `[y, x]` 读取。
 
 每个 Terrain 一份 `TreeField`，持有全部树种的候选、每相机视图和 GPU 资源；`TreeSector` 只描述树种。候选在 Bake 时按「格 → Morton」排序，运行时切成平铺的 64 宽 `TreeChunk`。两个后端输出同一 Arena 布局，段由 View、树种、LOD、Stable/Fade 决定。CPU 以 `DrawMeshInstancedProcedural` 提交已知计数，不分配 indirect 参数。GPU 用一次前缀和写入全部偏移与参数，再 `DrawMeshInstancedIndirect`；Dispatch 数不随树种、LOD 和级联增长。正常帧不读回数量来决定是否绘制。
 

@@ -8,13 +8,10 @@ namespace Landscape.FoliagePipeline
     public static class FoliageResidency
     {
         internal const int DefaultTerrainBudget = 2;
-        internal const int DefaultDetailPageBudget = 8;
+        internal const int DefaultGrassMemoryBudget = 256;
         internal const int DefaultPageVisibilityHoldFrames = 12;
-
-        internal class PageLease
-        {
-            internal ulong species;
-        }
+        private const long Mebibyte = 1024 * 1024;
+        private const long UploadBytesPerFrame = 4 * Mebibyte;
 
         private class TerrainEntry
         {
@@ -35,41 +32,40 @@ namespace Landscape.FoliagePipeline
             internal Plane[] planes = new Plane[6];
         }
 
-        private struct PageCandidate
+        internal struct PageCandidate
         {
             internal GrassComponent component;
             internal int species;
-            internal ulong speciesKey;
+            internal long bytes;
             internal int pageX;
             internal int pageY;
             internal bool visible;
             internal bool resident;
-            internal bool selected;
             internal float distance;
             internal int lastUse;
         }
 
         private static readonly Dictionary<ulong, TerrainEntry> s_Entries = new Dictionary<ulong, TerrainEntry>();
         private static readonly Dictionary<ulong, CameraView> s_Views = new Dictionary<ulong, CameraView>();
-        private static readonly Dictionary<ulong, int> s_PageSlots = new Dictionary<ulong, int>();
-        private static readonly HashSet<PageLease> s_PageLeases = new HashSet<PageLease>();
         private static readonly List<TerrainEntry> s_TerrainSort = new List<TerrainEntry>();
         private static readonly List<PageCandidate> s_PageSort = new List<PageCandidate>();
         private static readonly List<ulong> s_StaleViews = new List<ulong>();
         private static int s_Frame;
         private static int s_ResidentTerrains;
         private static int s_ResidentDetailPages;
-        private static int s_SelectedDetailPages;
+        private static long s_GrassBytes;
+        private static long s_UploadedBytes;
+        private static int s_UploadFrame = -1;
         private static long s_PageHits;
         private static long s_PageEvictions;
         private static int s_TerrainBudget = DefaultTerrainBudget;
-        private static int s_DetailPageBudget = DefaultDetailPageBudget;
+        private static int s_GrassMemoryBudget = DefaultGrassMemoryBudget;
         private static int s_PageVisibilityHoldFrames = DefaultPageVisibilityHoldFrames;
         private static float s_GrassDistanceScale = 1f;
 
         public static int ResidentTerrains { get { return s_ResidentTerrains; } }
         public static int ResidentDetailPages { get { return s_ResidentDetailPages; } }
-        public static int SelectedDetailPages { get { return s_SelectedDetailPages; } }
+        public static long GrassBytes { get { return s_GrassBytes; } }
         public static long PageHits { get { return s_PageHits; } }
         public static long PageEvictions { get { return s_PageEvictions; } }
 
@@ -78,43 +74,68 @@ namespace Landscape.FoliagePipeline
         {
             s_Entries.Clear();
             s_Views.Clear();
-            s_PageSlots.Clear();
-            s_PageLeases.Clear();
             s_TerrainSort.Clear();
             s_PageSort.Clear();
             s_StaleViews.Clear();
             s_ResidentTerrains = 0;
             s_ResidentDetailPages = 0;
-            s_SelectedDetailPages = 0;
+            s_GrassBytes = 0;
+            s_UploadedBytes = 0;
+            s_UploadFrame = -1;
             s_PageHits = 0;
             s_PageEvictions = 0;
             s_TerrainBudget = DefaultTerrainBudget;
-            s_DetailPageBudget = DefaultDetailPageBudget;
+            s_GrassMemoryBudget = DefaultGrassMemoryBudget;
             s_PageVisibilityHoldFrames = DefaultPageVisibilityHoldFrames;
             s_GrassDistanceScale = 1f;
         }
 
-        internal static bool TryAcquireDetailPageSlot(in ulong species, out PageLease lease)
+        internal static void TrackGrassBuffer(in long bytes)
         {
-            s_PageSlots.TryGetValue(species, out int count);
-            lease = null;
-            if (count >= s_DetailPageBudget) { return false; }
-            lease = new PageLease();
-            lease.species = species;
-            s_PageLeases.Add(lease);
-            s_PageSlots[species] = count + 1;
-            ++s_ResidentDetailPages;
+            s_GrassBytes += bytes;
+        }
+
+        // One upload always passes, so a page larger than the frame limit still becomes visible.
+        internal static bool TryReserveUpload(in int frame, in long bytes)
+        {
+            if (s_UploadFrame != frame)
+            {
+                s_UploadFrame = frame;
+                s_UploadedBytes = 0;
+            }
+            if (s_UploadedBytes > 0 && s_UploadedBytes + bytes > UploadBytesPerFrame) { return false; }
+            s_UploadedBytes += bytes;
             return true;
         }
 
-        internal static void ReleaseDetailPageSlot(PageLease lease)
+        internal static int ComparePages(PageCandidate a, PageCandidate b)
         {
-            if (lease == null || !s_PageLeases.Remove(lease)) { return; }
-            ulong species = lease.species;
-            int count = s_PageSlots[species];
-            if (count == 1) { s_PageSlots.Remove(species); }
-            else { s_PageSlots[species] = count - 1; }
-            --s_ResidentDetailPages;
+            if (a.visible != b.visible) { return a.visible ? -1 : 1; }
+            float da = a.distance * (a.resident ? 0.81f : 1f);
+            float db = b.distance * (b.resident ? 0.81f : 1f);
+            int result = da.CompareTo(db);
+            if (result != 0) { return result; }
+            if (a.resident != b.resident) { return a.resident ? -1 : 1; }
+            result = b.lastUse.CompareTo(a.lastUse);
+            if (result != 0) { return result; }
+            result = EntityId.ToULong(a.component.GetEntityId()).CompareTo(EntityId.ToULong(b.component.GetEntityId()));
+            if (result != 0) { return result; }
+            result = a.species.CompareTo(b.species);
+            if (result != 0) { return result; }
+            result = a.pageX.CompareTo(b.pageX);
+            return result != 0 ? result : a.pageY.CompareTo(b.pageY);
+        }
+
+        // Stops at the first page that does not fit, so a small far page never displaces a nearer one.
+        internal static int PagesWithinBudget(List<PageCandidate> pages, in long bytes)
+        {
+            long used = 0;
+            for (int i = 0; i < pages.Count; ++i)
+            {
+                used += pages[i].bytes;
+                if (used > bytes) { return i; }
+            }
+            return pages.Count;
         }
 
         internal static void Register(Terrain terrain, GrassComponent grass)
@@ -204,13 +225,13 @@ namespace Landscape.FoliagePipeline
         internal static bool ApplySettings(FoliageRenderSettings settings)
         {
             int terrainBudget = math.max(settings.residentTerrainBudget, 1);
-            int pageBudget = math.max(settings.grassDetailPageBudget, 0);
+            int grassBudget = math.max(settings.grassMemoryBudget, 0);
             int holdFrames = math.max(settings.pageVisibilityHoldFrames, 0);
             float grassScale = math.max(settings.grassDistanceScale, 0f);
-            bool settingsChanged = s_TerrainBudget != terrainBudget || s_DetailPageBudget != pageBudget ||
+            bool settingsChanged = s_TerrainBudget != terrainBudget || s_GrassMemoryBudget != grassBudget ||
                 s_PageVisibilityHoldFrames != holdFrames || s_GrassDistanceScale != grassScale;
             s_TerrainBudget = terrainBudget;
-            s_DetailPageBudget = pageBudget;
+            s_GrassMemoryBudget = grassBudget;
             s_PageVisibilityHoldFrames = holdFrames;
             s_GrassDistanceScale = grassScale;
             return settingsChanged;
@@ -288,6 +309,7 @@ namespace Landscape.FoliagePipeline
             }
 
             s_PageSort.Clear();
+            long detailBytes = s_GrassMemoryBudget * Mebibyte;
             for (int i = 0; i < s_TerrainSort.Count; ++i)
             {
                 TerrainEntry entry = s_TerrainSort[i];
@@ -298,6 +320,7 @@ namespace Landscape.FoliagePipeline
                 for (int species = 0; species < speciesCount; ++species)
                 {
                     GrassSection[] sections = grass.grassSectors[species].sections;
+                    detailBytes -= grass.BaseBytes(species);
                     for (int x = 0; x < FoliageAssetCodec.PageAxis; ++x)
                     {
                         for (int y = 0; y < FoliageAssetCodec.PageAxis; ++y)
@@ -311,7 +334,7 @@ namespace Landscape.FoliagePipeline
                             PageCandidate candidate = new PageCandidate();
                             candidate.component = grass;
                             candidate.species = species;
-                            candidate.speciesKey = grass.grassSectors[species].speciesKey;
+                            candidate.bytes = grass.DetailBytes(species, x, y);
                             candidate.pageX = x;
                             candidate.pageY = y;
                             candidate.visible = false;
@@ -345,56 +368,20 @@ namespace Landscape.FoliagePipeline
                     }
                 }
             }
-            s_PageSort.Sort((a, b) =>
-            {
-                if (a.speciesKey != b.speciesKey) { return a.speciesKey.CompareTo(b.speciesKey); }
-                if (a.visible != b.visible) { return a.visible ? -1 : 1; }
-                float da = a.distance * (a.resident ? 0.81f : 1f);
-                float db = b.distance * (b.resident ? 0.81f : 1f);
-                int result = da.CompareTo(db);
-                if (result != 0) { return result; }
-                if (a.resident != b.resident) { return a.resident ? -1 : 1; }
-                result = b.lastUse.CompareTo(a.lastUse);
-                if (result != 0) { return result; }
-                result = EntityId.ToULong(a.component.GetEntityId()).CompareTo(EntityId.ToULong(b.component.GetEntityId()));
-                if (result != 0) { return result; }
-                result = a.pageX.CompareTo(b.pageX);
-                return result != 0 ? result : a.pageY.CompareTo(b.pageY);
-            });
-            ulong lastSpecies = 0;
-            bool hasSpecies = false;
-            int used = 0;
-            s_SelectedDetailPages = 0;
-            for (int i = 0; i < s_PageSort.Count; ++i)
+            s_PageSort.Sort(ComparePages);
+            s_ResidentDetailPages = PagesWithinBudget(s_PageSort, detailBytes);
+            for (int i = s_ResidentDetailPages; i < s_PageSort.Count; ++i)
             {
                 PageCandidate candidate = s_PageSort[i];
-                if (!hasSpecies || candidate.speciesKey != lastSpecies)
-                {
-                    lastSpecies = candidate.speciesKey;
-                    hasSpecies = true;
-                    used = 0;
-                }
-                candidate.selected = used < s_DetailPageBudget;
-                if (candidate.selected)
-                {
-                    ++used;
-                    ++s_SelectedDetailPages;
-                    if (candidate.resident) { ++s_PageHits; }
-                }
-                else if (candidate.resident)
-                {
-                    ++s_PageEvictions;
-                    candidate.component.SetDetailResident(candidate.species, candidate.pageX, candidate.pageY, false, 0);
-                }
-                s_PageSort[i] = candidate;
+                if (!candidate.resident) { continue; }
+                ++s_PageEvictions;
+                candidate.component.SetDetailResident(candidate.species, candidate.pageX, candidate.pageY, false, 0);
             }
-            for (int i = 0; i < s_PageSort.Count; ++i)
+            for (int i = 0; i < s_ResidentDetailPages; ++i)
             {
                 PageCandidate candidate = s_PageSort[i];
-                if (candidate.selected)
-                {
-                    candidate.component.SetDetailResident(candidate.species, candidate.pageX, candidate.pageY, true, s_Frame);
-                }
+                if (candidate.resident) { ++s_PageHits; }
+                candidate.component.SetDetailResident(candidate.species, candidate.pageX, candidate.pageY, true, s_Frame);
             }
         }
     }

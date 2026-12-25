@@ -330,6 +330,16 @@ namespace Landscape.FoliagePipeline
             return grassSectors != null && grassSectors[species].IsDetailEmpty(x, y);
         }
 
+        internal long BaseBytes(in int species)
+        {
+            return grassSectors[species].BaseBytes(m_DensityScale);
+        }
+
+        internal long DetailBytes(in int species, in int x, in int y)
+        {
+            return grassSectors[species].DetailBytes(x, y, m_DensityScale);
+        }
+
         internal int ResidentDetailPageCount()
         {
             if (m_DetailResident == null) { return 0; }
@@ -364,11 +374,10 @@ namespace Landscape.FoliagePipeline
         {
             if (!m_RuntimeReady || !m_Resident || grassSectors == null) { return; }
             int index = (species * FoliageAssetCodec.PageAxis * FoliageAssetCodec.PageAxis) + x * FoliageAssetCodec.PageAxis + y;
-            bool changed = m_DetailResident[index] != resident;
-            if (changed) { m_DetailResident[index] = resident; }
-            if (changed || resident) { grassSectors[species].SetDetailResident(x, y, resident); }
             if (resident) { m_PageLastUsed[index] = frame; }
+            if (m_DetailResident[index] == resident) { return; }
+            m_DetailResident[index] = resident;
+            grassSectors[species].SetDetailResident(x, y, resident);
         }
-
     }
 }

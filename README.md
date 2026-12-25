@@ -61,7 +61,7 @@
 | 控件 | 默认 | 说明 |
 |---|---|---|
 | Resident Terrain Budget | 2 | 同时驻留的 Terrain 数，最小 1 |
-| Grass Detail Page Budget | 8 | 每个草 prefab 跨 Terrain 的细节页数。0 表示只保留基础层 |
+| Grass Memory Budget | 256 | 全部草实例缓冲的 MiB 预算，跨 Terrain 共用。基础层始终保留，0 表示不加载细节页。移动端建议从 64 开始 |
 | Page Visibility Hold Frames | 12 | 细节页离开视锥后继续参与选择的帧数 |
 
 预算可以在 Play 中调整。`4×4` 页划分和基础层公式属于资产格式，运行时不能改。

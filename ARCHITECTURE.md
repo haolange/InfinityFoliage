@@ -48,7 +48,6 @@ Docs/                       验收记录与证据
 | 空间格 | `BoundSection`。边数 `N = numSection`，下标 `CellIndex(x, y) = x * N + y` |
 | 草页 | 一种草的一块密度。基础层页坐标为 `-1,-1`；细节页坐标为 `0..3 × 0..3` |
 | 细节层序号 | `grassIndex`，当前 Terrain 上 `detailPrototypes` 的下标，用于取样和文件名 |
-| 草种槽键 | `speciesKey`，细节原型 prefab 的实体标识。细节页预算按这个键跨 Terrain 计数 |
 | 候选 | 一棵树实例。一个 Terrain 的全部树种按「树种 → 格 → Morton」排成一个数组 |
 | 块 | `TreeChunk`，同一树种内连续的 64 个候选及其包围盒。平铺一层，可以跨格 |
 | View | 相机的一组可见结果。0 是颜色相机，`1 + c` 是级联 `c` |
@@ -100,7 +99,7 @@ Docs/                       验收记录与证据
 | `treeFadeWidth` | 0.2，范围 0.01–0.99 | 树组件 |
 | `treeLodHysteresis` | 0.08，范围 0–0.5 | 树组件 |
 | `residentTerrainBudget` | 2，最小 1 | 仅全局 |
-| `grassDetailPageBudget` | 8，最小 0 | 仅全局 |
+| `grassMemoryBudget` | 256 MiB，最小 0 | 仅全局 |
 | `pageVisibilityHoldFrames` | 12，最小 0 | 仅全局 |
 
 `TreeComponent.fadeDuration` 默认 0.5，范围 0.05–2，只驱动时间窗淡化。草密度来自 `Terrain.detailObjectDensity`，`GrassComponent.SetDensityScale` 写回该值。主光阴影距离、级联数量和分割由 URP 资产决定。
@@ -134,11 +133,11 @@ detail = density - base
 
 ### 6.3 驻留
 
-`FoliageResidency` 先按视点选择最多 `residentTerrainBudget` 个 Terrain。已驻留 Terrain 在排序距离上乘 0.81。选中的 Terrain 调用 `SetResident`，基础层随 Terrain 加载，不占用细节页槽。
+`FoliageResidency` 先按视点选择最多 `residentTerrainBudget` 个 Terrain。已驻留 Terrain 在排序距离上乘 0.81。选中的 Terrain 调用 `SetResident`，基础层随 Terrain 加载，始终保留。
 
-细节页按草种槽键分别保留最多 `grassDetailPageBudget` 个。排序依次考虑槽键、当前可见、距离、是否已经驻留、上次使用帧和页坐标；已驻留页的排序距离乘 0.81。离开视锥后，已驻留页在 `pageVisibilityHoldFrames` 内仍按可见优先级参与排序。预算为 0 时不申请细节页，基础层继续可用。
+`grassMemoryBudget` 是全部草实例缓冲的预算，跨 Terrain 和草种共用。先扣除驻留 Terrain 的基础层，余量按顺序分给细节页，遇到第一个放不下的页就停止。顺序依次为当前可见、距离、是否已经驻留、上次使用帧；已驻留页的排序距离乘 0.81，离开视锥后在 `pageVisibilityHoldFrames` 内仍按可见处理。页的字节数由场景里每格的 `count` 和当前密度估算，不需要先加载资产。预算为 0 时只有基础层。
 
-加载是异步的。页被取消或 Terrain 退出驻留时增加代次；过期回调只释放自己的资源和租约。构建失败时归还租约并释放已分配的缓冲。
+加载是异步的。页被取消或 Terrain 退出驻留时增加代次，过期回调只卸载自己的资产。撒点完成的页每帧最多上传 4 MiB，且至少放行一页。`FoliageResidency.GrassBytes` 给出当前实际占用。
 
 运行中 `detailObjectDensity` 变化只重建已驻留页的 scatter，不改烘焙文件。
 

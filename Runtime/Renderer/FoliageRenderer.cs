@@ -55,7 +55,7 @@ namespace Landscape.FoliagePipeline
 
         [Header("Residency")]
         [Min(1)] public int residentTerrainBudget = 2;
-        [Min(0)] public int grassDetailPageBudget = 8;
+        [Min(0), Tooltip("GPU memory for all grass instances, in MiB.")] public int grassMemoryBudget = 256;
         [Min(0)] public int pageVisibilityHoldFrames = 12;
     }
 

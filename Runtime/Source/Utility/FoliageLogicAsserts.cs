@@ -106,55 +106,36 @@ namespace Landscape.FoliagePipeline
 
         static void AssertResidencyBudget()
         {
-            FoliageResidency.PageLease[] leases = new FoliageResidency.PageLease[FoliageResidency.DefaultDetailPageBudget];
-            for (int i = 0; i < leases.Length; ++i)
+            if (new FoliageRenderSettings().grassMemoryBudget != FoliageResidency.DefaultGrassMemoryBudget) { Fail("grass memory budget must default to the residency default"); }
+            var pages = new List<FoliageResidency.PageCandidate>();
+            for (int i = 0; i < 5; ++i)
             {
-                if (!FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out leases[i])) { Fail("detail page pool must admit its full budget"); }
+                FoliageResidency.PageCandidate page = default;
+                page.species = i;
+                page.visible = i != 1;
+                page.resident = i == 4;
+                page.distance = i == 4 ? 440f : 100f * (4 - i);
+                page.bytes = i == 0 ? 1 : 10;
+                pages.Add(page);
             }
-            if (!FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue - 1, out FoliageResidency.PageLease otherSpecies))
+            pages.Sort(FoliageResidency.ComparePages);
+            int[] expected = { 3, 2, 4, 0, 1 };
+            for (int i = 0; i < expected.Length; ++i)
             {
-                Fail("different grass species must have independent page budgets");
+                if (pages[i].species != expected[i]) { Fail("grass pages must rank by visibility, then distance with a residency bias"); }
             }
-            if (FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out FoliageResidency.PageLease excess))
+            if (FoliageResidency.PagesWithinBudget(pages, 41) != 5 || FoliageResidency.PagesWithinBudget(pages, 40) != 4 ||
+                FoliageResidency.PagesWithinBudget(pages, 25) != 2 || FoliageResidency.PagesWithinBudget(pages, 0) != 0 || FoliageResidency.PagesWithinBudget(pages, -10) != 0)
             {
-                FoliageResidency.ReleaseDetailPageSlot(excess);
-                Fail("detail page pool must reject a ninth page per grass species");
+                Fail("the grass budget must admit the ranked prefix that fits and stop there");
             }
-            FoliageResidency.ReleaseDetailPageSlot(leases[0]);
-            if (!FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out FoliageResidency.PageLease replacement))
-            {
-                Fail("released page slot must allow reload");
-            }
-            FoliageResidency.ReleaseDetailPageSlot(replacement);
-            FoliageResidency.ReleaseDetailPageSlot(otherSpecies);
-            for (int i = 1; i < leases.Length; ++i) { FoliageResidency.ReleaseDetailPageSlot(leases[i]); }
 
-            FoliageRenderSettings settings = new FoliageRenderSettings();
-            settings.grassDetailPageBudget = 3;
-            FoliageResidency.ApplySettings(settings);
-            FoliageResidency.PageLease[] reduced = new FoliageResidency.PageLease[3];
-            for (int i = 0; i < reduced.Length; ++i)
+            const long mebibyte = 1024 * 1024;
+            if (!FoliageResidency.TryReserveUpload(-10, 6 * mebibyte) || FoliageResidency.TryReserveUpload(-10, 1) ||
+                !FoliageResidency.TryReserveUpload(-9, 3 * mebibyte) || !FoliageResidency.TryReserveUpload(-9, mebibyte) || FoliageResidency.TryReserveUpload(-9, 1))
             {
-                if (!FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out reduced[i]))
-                {
-                    Fail("runtime detail budget must admit its configured page count");
-                }
+                Fail("a frame uploads at least one grass page and at most 4 MiB beyond it");
             }
-            if (FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out excess))
-            {
-                FoliageResidency.ReleaseDetailPageSlot(excess);
-                Fail("runtime detail budget must reject an excess page");
-            }
-            for (int i = 0; i < reduced.Length; ++i) { FoliageResidency.ReleaseDetailPageSlot(reduced[i]); }
-            settings.grassDetailPageBudget = 0;
-            FoliageResidency.ApplySettings(settings);
-            if (FoliageResidency.TryAcquireDetailPageSlot(ulong.MaxValue, out excess))
-            {
-                FoliageResidency.ReleaseDetailPageSlot(excess);
-                Fail("zero detail budget must retain only the grass base layer");
-            }
-            settings.grassDetailPageBudget = FoliageResidency.DefaultDetailPageBudget;
-            FoliageResidency.ApplySettings(settings);
         }
 
         static void AssertGrassResidencyDemand()

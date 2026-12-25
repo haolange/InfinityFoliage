@@ -13,13 +13,13 @@ namespace Landscape.FoliagePipeline
         public int grassIndex;
         public GrassSection[] sections;
 
-        internal ulong speciesKey { get { return m_SpeciesKey; } }
         internal float4 sizeRange { get { return m_SizeRange; } }
 
         private float4 m_SizeRange;
-        private ulong m_SpeciesKey;
         private GrassPage m_Base;
         private GrassPage[] m_Details;
+        private long m_InstanceCount;
+        private long[] m_DetailInstances;
         private bool m_Resident;
         private int m_ForwardPass = -1;
         private int m_DepthPass = -1;
@@ -34,24 +34,49 @@ namespace Landscape.FoliagePipeline
         {
             DetailPrototype detailPrototype = terrainData.detailPrototypes[grassIndex];
             m_SizeRange = new float4(detailPrototype.minWidth, detailPrototype.maxWidth, detailPrototype.minHeight, detailPrototype.maxHeight);
-            m_SpeciesKey = EntityId.ToULong(detailPrototype.prototype.GetEntityId());
             int resolution = terrainData.detailResolution;
             float2 origin = new float2(terrainPosition.x, terrainPosition.z);
             float2 pixelSize = new float2(terrainData.size.x / resolution, terrainData.size.z / resolution);
             m_Base = new GrassPage(this, FoliageAssetCodec.GrassBasePath(assetKey, grassIndex), -1, -1, resolution, numSection, origin, pixelSize);
             m_Details = new GrassPage[FoliageAssetCodec.PageAxis * FoliageAssetCodec.PageAxis];
+            m_DetailInstances = new long[m_Details.Length];
+            m_InstanceCount = CountInstances(new GrassPageLayout(grassIndex, -1, -1, resolution, numSection));
             for (int x = 0; x < FoliageAssetCodec.PageAxis; ++x)
             {
                 for (int y = 0; y < FoliageAssetCodec.PageAxis; ++y)
                 {
                     int index = x * FoliageAssetCodec.PageAxis + y;
                     m_Details[index] = new GrassPage(this, FoliageAssetCodec.GrassPagePath(assetKey, grassIndex, x, y), x, y, resolution, numSection, origin, pixelSize);
+                    m_DetailInstances[index] = CountInstances(new GrassPageLayout(grassIndex, x, y, resolution, numSection));
                 }
             }
             Material material = grass.materials[0];
             m_ForwardPass = material.FindPass("ForwardLit-Instance");
             m_DepthPass = material.FindPass("FoliageDepth");
             m_ShadowPass = material.FindPass("FoliageShadow");
+        }
+
+        private long CountInstances(in GrassPageLayout page)
+        {
+            long count = 0;
+            for (int i = 0; i < page.cellCount; ++i)
+            {
+                int2 cell = page.Cell(i);
+                count += sections[FoliageLogic.CellIndex(cell.x, cell.y, page.numSection)].count;
+            }
+            return count;
+        }
+
+        // Baked cell counts hold both layers; the base layer keeps one instance in BaseDivisor.
+        internal long BaseBytes(in float densityScale)
+        {
+            return (long)(m_InstanceCount * densityScale / FoliageAssetCodec.BaseDivisor) * GrassPage.ElementSize;
+        }
+
+        internal long DetailBytes(in int pageX, in int pageY, in float densityScale)
+        {
+            long instances = m_DetailInstances[pageX * FoliageAssetCodec.PageAxis + pageY] * (FoliageAssetCodec.BaseDivisor - 1);
+            return (long)(instances * densityScale / FoliageAssetCodec.BaseDivisor) * GrassPage.ElementSize;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
