@@ -38,7 +38,6 @@ namespace Landscape.FoliagePipeline.Editor
                 {
                     treeComponent.treeSectors[index] = new TreeSector();
                     treeComponent.treeSectors[index].treeIndex = index;
-                    treeComponent.treeSectors[index].RebuildSpatialGrid(treeComponent.numSection, terrainData.heightmapResolution - 1, SelectObject.transform.position, terrainData.bounds);
 
                     TreePrototype treePrototype = terrainData.treePrototypes[index];
                     List<Mesh> meshes = new List<Mesh>();
@@ -151,14 +150,15 @@ namespace Landscape.FoliagePipeline.Editor
             {
                 var treeComponent = selectObject.GetComponent<TreeComponent>();
                 if (treeComponent == null) { continue; }
-                treeComponent.BakeAfterTransforms();
+                TerrainData terrainData = selectObject.GetComponent<Terrain>().terrainData;
                 string assetKey = FoliageAssetWriter.AssetKey(selectObject);
                 List<FoliageAssetWriter.Entry> entries = new List<FoliageAssetWriter.Entry>(treeComponent.treeSectors.Length);
                 for (int i = 0; i < treeComponent.treeSectors.Length; ++i)
                 {
                     TreeSector sector = treeComponent.treeSectors[i];
                     if (sector == null || sector.transforms == null) { throw new InvalidOperationException("Tree candidates were not generated."); }
-                    entries.Add(new FoliageAssetWriter.Entry("tree_" + sector.treeIndex, FoliageAssetCodec.EncodeTree(sector.treeIndex, sector.transforms)));
+                    int[] cellCounts = sector.SortTransforms(treeComponent.numSection, terrainData.heightmapResolution - 1, selectObject.transform.position);
+                    entries.Add(new FoliageAssetWriter.Entry("tree_" + sector.treeIndex, FoliageAssetCodec.EncodeTree(sector.treeIndex, sector.transforms, cellCounts)));
                 }
                 treeRequests.Add(new FoliageAssetWriter.Request(assetKey, "tree_", entries));
                 bakedTrees.Add(treeComponent);

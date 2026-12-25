@@ -18,13 +18,35 @@ namespace Landscape.FoliagePipeline
         }
     }
 
-    [Serializable]
-    public struct TreeCell
+    // The structs below mirror TreeVisibility.compute.
+    public struct TreeChunk
     {
-        public int boundIndex;
-        [UnityEngine.HideInInspector]
-        public int offset;
-        [UnityEngine.HideInInspector]
-        public int count;
+        public Aabb box;
+        public int first;
+        public int speciesCount;
+
+        public int species { get { return speciesCount & 0xFFFF; } }
+        public int count { get { return speciesCount >> 16; } }
+    }
+
+    public struct TreeSpecies
+    {
+        public Aabb bound;
+        public int lodCount;
+        public uint ditherMask;
+        public int firstChunk;
+        public int chunkCount;
+        public int firstCount;
+        public int firstSegment;
+    }
+
+    public struct TreeFade
+    {
+        public float4 hold;
+        public float4 now;
+        public float alpha;
+        public uint fading;
+        public uint commit;
+        public uint pad;
     }
 }

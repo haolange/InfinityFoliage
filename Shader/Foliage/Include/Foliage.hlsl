@@ -7,30 +7,34 @@ SamplerState Global_bilinear_clamp_sampler;
 
 struct TreeElement
 {
-     float4x4 matrix_World;
+    float4 rowX;
+    float4 rowY;
+    float4 rowZ;
 };
 
+struct TreeInstance
+{
+    float4x4 matrixWorld;
+    float lodFactor;
+};
+
+int _TreeSegment;
+StructuredBuffer<uint> _TreeOffsetBuffer;
 StructuredBuffer<uint> _TreeIndexBuffer;
 StructuredBuffer<TreeElement> _TreeElementBuffer;
-#if defined(FOLIAGE_LOD_WEIGHT)
-StructuredBuffer<float> _LodWeightBuffer;
-#endif
-#if defined(FOLIAGE_GPU_TEMPORAL)
-StructuredBuffer<float4> _TreeFadeState;
-#endif
-float _LODFactor;
-float _LodFadeEnable;
 
-float FoliageLodFactor(uint instanceId)
+// SV_InstanceID excludes the indirect start instance on DirectX, so each draw reads the start of its segment.
+// Entry: candidate in bits 0-22, incoming side in bit 23, outgoing weight in bits 24-31.
+TreeInstance LoadTreeInstance(uint instanceId)
 {
-    float lodFactor = _LODFactor;
-#if defined(FOLIAGE_LOD_WEIGHT)
-    lodFactor = _LodWeightBuffer[instanceId] * _LODFactor;
-#elif defined(FOLIAGE_GPU_TEMPORAL)
-    float alpha = _TreeFadeState[0].x;
-    lodFactor = _LODFactor > 0.0 ? 1.0 - alpha : alpha - 1.0;
-#endif
-    return lodFactor;
+    uint entry = _TreeIndexBuffer[_TreeOffsetBuffer[_TreeSegment] + instanceId];
+    TreeElement element = _TreeElementBuffer[entry & 0x7fffffu];
+    float weight = (entry >> 24) / 255.0;
+
+    TreeInstance instance;
+    instance.matrixWorld = float4x4(element.rowX, element.rowY, element.rowZ, float4(0.0, 0.0, 0.0, 1.0));
+    instance.lodFactor = (entry & 0x800000u) != 0u ? -weight : weight;
+    return instance;
 }
 
 struct GrassElement

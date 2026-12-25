@@ -20,7 +20,7 @@
 
 命名空间为 `Landscape.FoliagePipeline`，编辑器代码为 `Landscape.FoliagePipeline.Editor`。
 
-运行数据只有两类流式资产：每种草一份基础密度层和 `4×4` 细节页，每种树一份候选流。场景组件保存资产键、空间格和网格引用。GPU 资源使用 `ComputeBuffer`。
+运行数据只有两类流式资产：每种草一份基础密度层和 `4×4` 细节页，每种树一份候选流。场景组件保存资产键、组件盒、草的空间格和网格引用。GPU 资源使用 `ComputeBuffer`。
 
 `FoliageRenderer.Create` 会执行 `FoliageLogicAsserts.Evaluate()`。断言位于 Runtime 程序集。
 
@@ -29,7 +29,7 @@
 ```text
 Runtime/Component/          GrassComponent、TreeComponent、FoliageComponent、WindComponent
 Runtime/Renderer/           FoliageRenderer 与颜色、深度、主光 Pass
-Runtime/Source/Foliage/     驻留、资产编解码、空间格、草页、树扇区、GPU 可见性
+Runtime/Source/Foliage/     驻留、资产编解码、空间格、草页、TreeField 与两个可见性后端
 Runtime/Source/Mesh/        MeshAsset、FoliageMesh、剔除与撒点 Job
 Runtime/Source/Utility/     几何、FoliageLogic、风参数
 Runtime/Resources/          TreeVisibility.compute
@@ -49,15 +49,16 @@ Docs/                       验收记录与证据
 | 草页 | 一种草的一块密度。基础层页坐标为 `-1,-1`；细节页坐标为 `0..3 × 0..3` |
 | 细节层序号 | `grassIndex`，当前 Terrain 上 `detailPrototypes` 的下标，用于取样和文件名 |
 | 草种槽键 | `speciesKey`，细节原型 prefab 的实体标识。细节页预算按这个键跨 Terrain 计数 |
-| 候选 | 一棵树实例。烘焙序列经 Morton 排序后进入该树种的数组 |
-| 格段 | `TreeCell.offset` 与 `TreeCell.count`，指向排序后候选的连续区间 |
-| 可见性中间表示 | 宽 64 的 chunk 位掩码。它是剔除结果，顶点着色器不读取它 |
-| 可见索引 | 最终 `uint` 下标，绑定为 `_TreeIndexBuffer` |
-| 淡化桶 | `LodBucket` 的 Stable、FadeOut、FadeIn，共 3 个绘制桶 |
+| 候选 | 一棵树实例。一个 Terrain 的全部树种按「树种 → 格 → Morton」排成一个数组 |
+| 块 | `TreeChunk`，同一树种内连续的 64 个候选及其包围盒。平铺一层，可以跨格 |
+| View | 相机的一组可见结果。0 是颜色相机，`1 + c` 是级联 `c` |
+| 淡化桶 | `LodBucket` 的 Stable 与 Fade |
+| 段 | View、树种、LOD、淡化桶的一个组合，对应 Arena 中的一段连续区间 |
+| Arena | 一台相机全部段的可见索引，绑定为 `_TreeIndexBuffer` |
 | 绘制批次 | `TreeLodBatch`，键为网格、LOD、淡化桶、子网格 |
 | 渲染标识 | `FoliageCameraData.renderId`。同一次相机渲染内的颜色、深度和阴影复用它 |
 
-草组件的 `BoundSector` 带有完整空间格。树组件的 `BoundSector` 只保存组件盒；每种树的 `TreeSector.boundSector` 另有自己的 `N×N` 格和 `visibleMap`。
+草组件的 `BoundSector` 带有完整空间格。树组件的 `BoundSector` 只保存组件盒，格与块的包围盒在加载时由候选生成。
 
 ## 4. 渲染相位
 
@@ -65,18 +66,17 @@ Docs/                       验收记录与证据
 
 每次相机渲染有一份 `FoliageCameraData`。`renderId` 在该上下文首次使用时分配，`prepared` 表示这份颜色结果已经完成剔除和打包。
 
-颜色或深度 Pass 的准备顺序：
+准备由本次渲染最先执行的 Pass 完成，并且在绑定 RenderTarget 之前结束：
 
-1. `FoliageResidency.UpdateView` 按视点更新 Terrain 与草页驻留。
-2. 用组件盒做视锥粗剔，得到本 Pass 的 `boundsVisible`。
-3. 若尚未准备：各组件 `Cull`，随后一次 `JobHandle.CompleteAll`，再 `Pack`，然后把 `prepared` 置真。
-4. 非仅准备的 Pass 对组件盒可见且允许绘制的组件调用 `Draw`。
+1. 写入本帧设置，`FoliageResidency.UpdateView` 按视点更新 Terrain 与草页驻留。
+2. 用组件盒做视锥粗剔，得到各颜色 Pass 共用的可见组件列表。
+3. 各组件 `Cull`，随后一次 `JobHandle.CompleteAll`，再 `Pack`，然后把 `prepared` 置真。
 
-草的 `Cull` 与 `Pack` 在组件盒之外仍然执行。草和树的颜色、深度 `Draw` 都要求组件盒可见。存在主光剔除平面时，树即使组件盒未进颜色视锥，仍会进入颜色阶段的 `Cull` 与 `Pack`，以便同一次准备生成级联所需的 LOD 状态。
+之后每个 Pass 只 `Draw`。关闭 `drawGrass` 或 `drawTrees` 时，对应组件不参与准备。草在组件盒之外仍然执行 `Cull` 与 `Pack`；树只在组件盒可见，或本次存在主光级联时执行。
 
-主光 Pass 的事件早于深度 Pass 和颜色 Pass。它实际执行时，先把各级联平面写入 `FoliageCameraData.shadowPlanes`，再以仅准备方式完成共享的颜色剔除和打包。每个级联对通过组件盒测试的树执行 `Cull`、`CompleteAll` 和 `Pack`；`Draw(Shadow)` 只提交本 `renderId` 已经打包的树视图。草在级联中只 `Draw(Shadow)`，沿用本次 `renderId` 已经准备好的可见页和 run。之后的深度 Pass 与颜色 Pass 看到 `prepared`，只绘制。
+主光 Pass 的事件早于深度和颜色 Pass。它执行时先把各级联平面写入 `FoliageCameraData.shadowPlanes`，再完成准备，因此颜色与全部级联在同一次 `Cull` 和 `Pack` 里得到结果。随后它绑定阴影图，逐级联只对通过组件盒测试的投射组件调用 `Draw(Shadow)`。树使用该级联自己的段，草沿用本次颜色可见页和 run。
 
-主光 Pass 在没有草或树投射体、URP 未启用主光阴影、阴影距离不大于 0、级联数超出 1 到 4，或需要向已有阴影图追加绘制但该纹理无效时直接返回。此时 `treePreZ` 决定准备位置：开启时由深度 Pass 完成准备并绘制，颜色 Pass 只绘制；关闭时由颜色 Pass 完成准备并绘制。`treePreZ` 默认开启。
+主光 Pass 在没有草或树投射体、URP 未启用主光阴影、阴影距离不大于 0、级联数超出 1 到 4，或需要向已有阴影图追加绘制但该纹理无效时直接返回。此时 `treePreZ` 开启由深度 Pass 准备，关闭由颜色 Pass 准备。`treePreZ` 默认开启。
 
 草页的 scatter 使用页私有 `JobHandle`。打包时只在该 Job 已完成的情况下取结果。未完成的新页保留上一份缓冲，第一次尚未就绪的页不绘制。这个 Job 不进入 Pass 共享的 `taskHandles`。
 
@@ -109,7 +109,7 @@ Docs/                       验收记录与证据
 
 `TreeOcclusionMode` 用位保存：`None = 0`，`Terrain = 1`，`Hzb = 2`，`TerrainAndHzb = 3`。Inspector 上的 Terrain Occlusion 与 GPU HZB 只映射这两位。
 
-实际后端变化时释放该树种已有视图。淡化开关或淡化模式变化时，CPU 在当帧重置 LOD，并作废该相机的层次 Z 缓冲和编辑器快照；GPU 在当帧带上重置标记，同样作废层次 Z 缓冲和快照。工作缓冲在对应后端第一次使用时分配，随扇区驻留保留；卸载、停用和 Renderer 释放时整组释放。GPU 初始化失败时释放已经分配的部分。
+实际后端变化时释放该 Terrain 的全部树视图。淡化开关或淡化模式变化时，在当帧重置 LOD，并作废该相机的层次 Z 缓冲。工作缓冲在对应后端第一次使用时分配，随 Terrain 驻留保留；切换后端、卸载和停用时整组释放。GPU 初始化失败时释放已经分配的部分。
 
 ## 6. 草
 
@@ -162,23 +162,35 @@ Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 
 `BuildTerrainTree` 按 `treePrototypes` 建立 `TreeSector`，并从 prefab 的 `LODGroup` 读取网格与屏幕过渡。`meshes[i]` 与 `lodInfos[i]` 一一对应；多个 LOD 引用同一网格时仍各占一槽。材质用去重后的列表。LOD0 的 `screenSize` 为 1，其后各档取上一档的 `screenRelativeTransitionHeight`。
 
-`UpdateTerrainTree` 收集 `treeInstances` 到 `treeTransforms`，再 Morton 排序并用 `CellFromLocal` 写入格段。资产提交成功后把 `transforms` 置空。该字段标记为 `NonSerialized`。`OnSave` 只在空间格数量变化时重建格。
+`UpdateTerrainTree` 收集 `treeInstances`，由 `TreeSector.SortTransforms` 按 `CellFromLocal` 与 Morton 排序，把每个非空格的数量和排好序的实例写入资产。场景只保留树种描述和资产键，`transforms` 标记为 `NonSerialized`。
 
 ### 7.2 候选与可见性
 
-一种树在内存中是排序后的包围盒、矩阵和实例所属格。CPU 与 GPU 读取同一份候选。
+每个驻留的 Terrain 有一份 `TreeField`，由 `TreeComponent` 持有。它拥有全部树种的候选、每相机视图和 GPU 资源；`TreeSector` 只提供网格、材质和 LOD。
 
-CPU 使用 Burst Job：格的地形遮挡、实例视锥与距离、LOD、三个桶的掩码，然后按候选顺序压缩成最终索引和计数。提交使用 `DrawMeshInstancedProcedural`，直接传入该桶计数。CPU 路径不创建、不上传 indirect 参数缓冲。
+全部树种资产返回后，`TreeFieldData` 直接读取资产内存，用 Burst Job 生成 48 字节的 `TreeElement` 三行矩阵、块盒和格盒。Job 完成的那一帧上传候选、卸载资产并参与绘制。实例包围盒在剔除时由矩阵推出。单个 Terrain 最多 65,535 个块，约 419 万棵，在加载时检查。
 
-GPU 在第一次打包时为每个 LOD 创建 indirect 参数 `ComputeBuffer`。`TreeVisibility.compute` 的核包括 `BuildHzb`、`BuildHzbMip`、`PrepareView`、`CullCells`、`CullInstances`、`ReduceChanges`、`AdvanceFade`、`CommitLod`、`EmitMasks`、`ScanBlocks`、`AddOffsets`、`Compact`、`CopyArgsCount`。每个 64 宽 chunk、每个桶写入两个 `uint` 掩码，再经分块计数、分层前缀和与按位排名写入最终索引和参数。提交使用 `DrawMeshInstancedIndirect`。
+两个后端执行相同阶段并输出相同布局：
 
-同一视图的暂存缓冲按 `CommandBuffer` 顺序上传和消费。实例可见性的低位是颜色，级联 `c` 使用 `2u << c`。LOD 只对颜色可见候选与有效级联投射候选的并集计算。
+```text
+格：视锥、距离、地形遮挡
+块：视锥、距离、级联平面 → 活跃块列表
+实例：视锥、距离、HZB、级联平面、LOD → 每实例 4 字节状态
+淡化：按树种归约并推进时间窗
+计数：每段每块的数量 → 一次前缀和 → 按候选顺序写入 Arena
+```
 
-GPU 路径不调度 CPU 的格、实例、LOD 和压缩 Job。正常帧不把索引读回 CPU。
+实例状态保存 hold、now、stable、各 View 的可见位和距离权重。LOD 只对颜色可见候选与级联投射候选的并集计算。一个块失去最后一个 View 后再处理一帧，用来清零状态和计数，之后不再参与；重置或 View 数增加时激活全部块。
+
+Arena entry 是 `实例 23 bit | 淡化侧 1 bit | 权重 8 bit`，Stable 的权重为 0。顶点着色器用本次绘制固定的 `_TreeSegment` 从 `_TreeOffsetBuffer` 读取段起点，再加 `SV_InstanceID` 取得 entry。
+
+CPU 后端是一串 Burst Job，上传偏移与 Arena，以已知数量提交 `DrawMeshInstancedProcedural`，不创建 indirect 参数。
+
+GPU 后端是 `TreeVisibility.compute`，核为 `PrepareView`、`CullCells`、`CullChunks`、`CullInstances`、`AdvanceFade`、`EmitCounts`、`ScanBlocks`、`AddOffsets`、`Compact`、`WriteArgs`。逐实例的核以活跃块数间接派发。一台相机在一个 Terrain 上的 Dispatch 数固定，与树种、LOD 和级联数无关；前缀和的层数随计数长度变化。提交使用 `DrawMeshInstancedIndirect`，正常帧不读回数量。
 
 ### 7.3 遮挡
 
-地形遮挡在两种后端使用同一保守测试：格盒采样高度图，比较盒底与地形。高度数据在该 Terrain 第一份树资产加载时批量采样一次，各种树复制到自己的数组。
+地形遮挡在两种后端使用同一保守测试：格盒采样高度图，比较盒底与地形。高度数据在创建 `TreeField` 时采样一次。
 
 层次 Z 缓冲只在 GPU 后端且遮挡模式含 `Hzb` 时生效。它在颜色 Pass 末尾用当前相机深度构建，分辨率 64×32，并保存与该深度 `TextureUVOrigin` 一致的投影。下一帧只有帧号差为 1、且视点连续时才使用。正交投影、MSAA 或缺少深度时不构建。关闭该选项或视点不连续时作废本视图的有效状态，不沿用上一帧深度。缺少层次 Z 缓冲时保留其余 GPU 可见性结果。
 
@@ -186,15 +198,15 @@ GPU 路径不调度 CPU 的格、实例、LOD 和压缩 Job。正常帧不把索
 
 屏幕半径按当前相机的投影计算。透视相机使用视野角，正交相机使用正交尺寸。颜色和阴影共用这个口径。`treeLodHysteresis` 只作用于时间窗的稳定档选择。
 
-时间窗按渲染相机保存 hold 与 now 两个视点和一份 `alpha`。连续移动从已经提交的 stable 档向目标追赶，每个时间窗最多跨越相邻一档。`FoliageLogic.ViewDiscontinuous` 在单帧位移大于 `clamp(绘制距离 × 0.25, 1, 8)`，或投影矩阵分量差超过 0.1 时判定为不连续，当前过渡硬切。CPU 在 Job 中推进；GPU 在自己的状态缓冲里归约，核为 `AdvanceFade` 与 `CommitLod`。
+时间窗按渲染相机保存 hold 与 now 两个视点，按树种保存一份 `alpha`。连续移动从已经提交的 stable 档向目标追赶，每个时间窗最多跨越相邻一档。`FoliageLogic.ViewDiscontinuous` 在单帧位移大于 `clamp(绘制距离 × 0.25, 1, 8)`，或投影矩阵分量差超过 0.1 时判定为不连续，当前过渡硬切。
 
-距离模式只看当前视点。硬切换点附近由 `treeFadeWidth` 形成过渡带，逐实例权重与该帧 fade 索引同槽保存，写入 `_LodWeightBuffer`。权重不进入矩阵或包围盒。`DistanceFadeSnap` 为 0.02。
+距离模式只看当前视点，不保留历史，视点跳变后立即给出该位置的权重。硬切换点附近由 `treeFadeWidth` 形成过渡带。`DistanceFadeSnap` 为 0.02。
 
-两种模式在 `treeLodFade` 关闭时只画 stable。只有相邻 LOD，且该网格的实例 Forward Pass 存在时，才同时提交 FadeOut 与 FadeIn。
+两种模式在 `treeLodFade` 关闭时只画 stable。只有相邻 LOD，且该网格的实例 Forward Pass 存在时才淡化。过渡中的实例在两个 LOD 的 Fade 段各写一个 entry，淡化侧相反、权重相同，因此淡出与淡入合用一次绘制。权重量化为 1 到 255，不进入矩阵或包围盒。
 
-阴影共用所属渲染相机的 LOD 历史、滞回、过渡档和进度，级联不另行推进。级联按自己的可见位过滤三个桶并压缩索引。画外但仍被级联平面接受的树保留投影。距离模式的级联权重按该级联自己的索引顺序压缩。
+阴影共用所属渲染相机的 LOD 历史、滞回、过渡档和权重，级联不另行推进。画外但仍被级联平面接受的树保留投影。
 
-颜色绘制次数按树种、LOD、桶和子网格相乘。每个相机的每个级联保留独立索引；GPU 上同时保留独立参数缓冲。
+颜色绘制次数按树种、LOD、桶和子网格相乘。一个 Pass 先提交全部 Stable，再提交全部 Fade，淡化关键字只切换一次。
 
 ### 7.5 主光级联体
 
@@ -218,7 +230,7 @@ clip(alpha > 0.0 ? alpha - _AlphaThreshold : -1.0)
 
 完全透明的纹素被拒绝。阈值比较只作用于正的 alpha。颜色与深度在开启 AlphaToMask 时输出 albedo alpha。阴影 Pass 关闭 AlphaToMask。
 
-`TreeLeave` 与 `TreeBrak` 的实例 Forward、`FoliageDepth`、`FoliageShadow` 声明 `FOLIAGE_LOD_WEIGHT` 与 `FOLIAGE_GPU_TEMPORAL`。距离淡化桶在绘制前绑定权重并打开前一个关键字，GPU 时间窗淡化桶绑定 `_TreeFadeState` 并打开后一个关键字，绘制后关闭。稳定桶、CPU 时间窗和普通 Forward / ShadowCaster 不绑定这些资源。草着色器不声明这两套变体。
+`TreeLeave` 与 `TreeBrak` 的实例 Forward、`FoliageDepth`、`FoliageShadow` 声明 `FOLIAGE_LOD_FADE`，只在 Fade 桶绘制期间打开。权重由顶点着色器从 Arena entry 解出，抖动剪裁只存在于这个变体，`TreeBrak` 的 Stable 变体不含 `discard`。草着色器不声明它。
 
 实例草和实例树的天空球谐由 `Foliage.hlsl` 的 `SampleFoliageSH` 计算，系数来自 `RenderSettings.ambientProbe`，只在颜色 Pass 绑定。普通 Forward 使用 URP 的 `SampleSH`。非均匀缩放的法线由 `TransformFoliageNormal` 计算。
 
@@ -230,7 +242,7 @@ clip(alpha > 0.0 ? alpha - _AlphaThreshold : -1.0)
 
 编辑器把流式文件写到 `Assets/Generated/Foliage/Resources/{assetKey}/`。`assetKey` 由已保存场景的 GUID 与 Terrain 对象标识组成。场景未保存时不能生成键。
 
-`FoliageAssetCodec` 的文件头写资产类型标识和结构参数：草为 `PageAxis` 与 `BaseDivisor`，树为单条记录的字节数。资产没有版本号，结构变化后重新 Bake。载荷经 Deflate 压缩并带校验。文件名：
+`FoliageAssetCodec` 的文件头写资产类型标识和结构参数：草为 `PageAxis` 与 `BaseDivisor`，树为单条记录的字节数。资产没有版本号，结构变化后重新 Bake。草的载荷经 Deflate 压缩并带校验；树的载荷不压缩，运行时按长度和格计数检查后直接读取资产内存。文件名：
 
 ```text
 grass_{grassIndex}_base.bytes
@@ -240,7 +252,7 @@ tree_{treeIndex}.bytes
 
 运行时用去掉扩展名的 Resources 路径加载。类型、结构参数或 Terrain 不匹配时拒绝该资产，并提示重新 Bake。目录本身就是资产清单，不另存索引文件。
 
-`FoliageAssetWriter.CommitBatch` 先把新内容写入临时文件，再用替换进入目标路径，成功后刷新导入并删除本类别中不再引用的旧文件。失败时按事务回滚。草的格计数在提交成功之后写入场景内存。树的候选编码在写盘前完成，场景在提交成功后只保留资产键。
+`FoliageAssetWriter.CommitBatch` 先把新内容写入临时文件，再用替换进入目标路径，成功后刷新导入并删除本类别中不再引用的旧文件。失败时按事务回滚。草的格计数在提交成功之后写入场景内存。树的候选编码在写盘前完成。
 
 这些生成文件属于宿主工程，不在本包仓库内。
 
@@ -258,10 +270,10 @@ tree_{treeIndex}.bytes
 
 草的格线表示 CPU 视锥和距离结果。页线表示该页处于基础层驻留还是细节页驻留。树的 CPU 实例线在 CPU 打包之后，按调试相机保存的 LOD 上色；未指定 `debugCamera` 时使用 Main Camera。GPU 实时实例线保持灰色。
 
-`Capture Visibility Snapshot` 只在编辑器 Play 中、对指定相机和当前帧读回 GPU 格过滤、最终可见索引、参数计数和距离权重。快照记录请求的后端与实际后端。`Clear Visibility Snapshot` 回到实时线框。
+`Capture Visibility Snapshot` 只在编辑器 Play 中、对指定相机和当前帧读回 GPU 的格标记、实例状态、段偏移和 Arena。快照记录请求的后端与实际后端。`Clear Visibility Snapshot` 回到实时线框。
 
 ## 12. 释放
 
-停用组件时注销驻留、释放 Native 集合和 GPU 缓冲，并恢复 Terrain 内置绘制距离。树扇区等待进行中的 Job 结束后再释放高度、格数据和计算缓冲。Renderer 释放时释放层次 Z 缓冲和各树组件持有的视图。
+停用组件时注销驻留、释放 Native 集合和 GPU 缓冲，并恢复 Terrain 内置绘制距离。`TreeField` 等待进行中的 Job 结束后再释放候选、视图和计算缓冲。Renderer 释放时释放层次 Z 缓冲和各树组件持有的视图。
 
 页或扇区在分配中途失败时释放已经拿到的缓冲和租约，不留下半套资源。

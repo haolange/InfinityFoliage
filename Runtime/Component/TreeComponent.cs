@@ -20,6 +20,8 @@ namespace Landscape.FoliagePipeline
     [AddComponentMenu("HG/Foliage/Tree Component")]
     public unsafe class TreeComponent : FoliageComponent
     {
+        const int OcclusionHeightRes = 64;
+
         [Header("Setting")]
         public int numSection = 16;
         [HideInInspector]
@@ -60,21 +62,24 @@ namespace Landscape.FoliagePipeline
         private MaterialPropertyBlock m_PropertyBlock;
         private bool m_RuntimeReady;
         private bool m_Resident;
-        private bool[] m_SectorReady;
         private int m_Generation;
-        private float[] m_OcclusionHeights;
+        private int m_PendingAssets;
+        private TextAsset[] m_LoadedAssets;
+        private TreeField m_Field;
         private FoliageRenderSettings m_RenderSettings;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetRenderSettings(FoliageRenderSettings settings)
         {
             m_RenderSettings = settings;
-            if (treeSectors == null) { return; }
-            TreeVisibilityBackend backend = ResolveBackend(settings);
-            for (int i = 0; i < treeSectors.Length; ++i)
+            if (m_Field == null) { return; }
+            if (m_Field.TryFinishBuild())
             {
-                if (m_SectorReady != null && m_SectorReady[i]) { treeSectors[i].SetBackend(backend); }
+                Aabb bound = boundSector.bound;
+                bound.Encapsulate(m_Field.bound);
+                boundSector.bound = bound;
             }
+            if (m_Field.isReady) { m_Field.SetBackend(ResolveBackend(settings)); }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -93,12 +98,7 @@ namespace Landscape.FoliagePipeline
             get
             {
                 if (requestedBackend == TreeVisibilityBackend.CPU) { return true; }
-                if (!Application.isPlaying || treeSectors == null) { return false; }
-                for (int i = 0; i < treeSectors.Length; ++i)
-                {
-                    if (m_SectorReady != null && m_SectorReady[i] && treeSectors[i].actualBackend == TreeVisibilityBackend.CPU) { return true; }
-                }
-                return false;
+                return hasField && m_Field.actualBackend == TreeVisibilityBackend.CPU;
             }
         }
 
@@ -108,15 +108,8 @@ namespace Landscape.FoliagePipeline
 #if UNITY_EDITOR
             if (debugCamera != null) { camera = debugCamera; }
 #endif
-            if (!Application.isPlaying || treeSectors == null) { return "Requested backend: " + requestedBackend + ". Runtime status is available in Play."; }
-            var summary = new System.Text.StringBuilder();
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (treeSectors[i] == null || m_SectorReady == null || !m_SectorReady[i]) { continue; }
-                if (summary.Length > 0) { summary.Append('\n'); }
-                summary.Append("Tree ").Append(i).Append(": ").Append(treeSectors[i].BackendStatus(camera));
-            }
-            return summary.Length > 0 ? summary.ToString() : "Requested backend: " + requestedBackend + ". No resident tree candidates.";
+            if (!Application.isPlaying) { return "Requested backend: " + requestedBackend + ". Runtime status is available in Play."; }
+            return hasField ? m_Field.BackendStatus(camera) : "Requested backend: " + requestedBackend + ". No resident tree candidates.";
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -138,17 +131,14 @@ namespace Landscape.FoliagePipeline
             return overrideMainShadows ? castMainShadowsOverride : settings.castTreeMainShadows;
         }
 
-        internal int sectorSize
+        bool hasField
         {
-            get
-            {
-                return terrainData.heightmapResolution - 1;
-            }
+            get { return m_Field != null && m_Field.isReady && m_Field.hasInstances; }
         }
 
         float[] SampleOcclusionHeight()
         {
-            const int res = 64;
+            const int res = OcclusionHeightRes;
             float[] heights = new float[res * res];
             float[,] samples = new float[res, res];
             float step = 1f / (res - 1);
@@ -170,7 +160,7 @@ namespace Landscape.FoliagePipeline
             foliageType = EFoliageType.Tree;
             terrainData = terrain.terrainData;
             if (!Application.isPlaying) { return; }
-            if (string.IsNullOrEmpty(assetKey) || boundSector == null)
+            if (string.IsNullOrEmpty(assetKey) || boundSector == null || treeSectors == null)
             {
                 Debug.LogError("Tree Terrain has no current streamed asset. Rebake this Terrain.", this);
                 return;
@@ -178,7 +168,6 @@ namespace Landscape.FoliagePipeline
             drawDistance = terrain.treeDistance;
             terrain.treeDistance = 0;
             m_PropertyBlock = new MaterialPropertyBlock();
-            m_SectorReady = new bool[treeSectors == null ? 0 : treeSectors.Length];
             m_RuntimeReady = true;
             FoliageResidency.Register(terrain, this);
         }
@@ -197,60 +186,52 @@ namespace Landscape.FoliagePipeline
             if (!m_RuntimeReady || m_Resident == resident) { return; }
             m_Resident = resident;
             ++m_Generation;
-            if (treeSectors == null) { return; }
             if (!resident)
             {
-                m_OcclusionHeights = null;
-                for (int i = 0; i < treeSectors.Length; ++i)
-                {
-                    m_SectorReady[i] = false;
-                    treeSectors[i].Release();
-                }
+                UnloadPendingAssets();
+                if (m_Field != null) { m_Field.Release(); m_Field = null; }
                 return;
             }
+            if (treeSectors.Length == 0) { return; }
             int generation = m_Generation;
+            m_PendingAssets = treeSectors.Length;
+            m_LoadedAssets = new TextAsset[treeSectors.Length];
             for (int i = 0; i < treeSectors.Length; ++i)
             {
-                TreeSector sector = treeSectors[i];
-                if (sector == null) { continue; }
                 int index = i;
-                string path = FoliageAssetCodec.TreePath(assetKey, sector.treeIndex);
+                string path = FoliageAssetCodec.TreePath(assetKey, treeSectors[i].treeIndex);
                 ResourceRequest request = Resources.LoadAsync<TextAsset>(path);
                 request.completed += operation =>
                 {
                     TextAsset asset = request.asset as TextAsset;
-                    if (generation != m_Generation || !m_Resident)
+                    if (generation != m_Generation)
                     {
                         if (asset != null) { Resources.UnloadAsset(asset); }
                         return;
                     }
-                    if (asset == null)
-                    {
-                        Debug.LogError("Missing foliage tree asset " + path + ". Rebake this Terrain.", this);
-                        return;
-                    }
-                    try
-                    {
-                        sector.LoadCandidates(FoliageAssetCodec.DecodeTree(asset.bytes, sector.treeIndex));
-                        float3 terrainPosition = transform.position;
-                        sector.Initialize(numSection, sectorSize, terrainPosition, terrainData.bounds);
-                        sector.BuildRuntimeData();
-                        if (m_OcclusionHeights == null) { m_OcclusionHeights = SampleOcclusionHeight(); }
-                        sector.SetHeightField(m_OcclusionHeights, 64, terrainPosition, terrainData.size);
-                        m_SectorReady[index] = true;
-                        EncapsulateComponentBound();
-                    }
-                    catch (Exception exception)
-                    {
-                        sector.Release();
-                        Debug.LogException(exception, this);
-                    }
-                    finally
-                    {
-                        Resources.UnloadAsset(asset);
-                    }
+                    if (asset == null) { Debug.LogError("Missing foliage tree asset " + path + ". Rebake this Terrain.", this); }
+                    m_LoadedAssets[index] = asset;
+                    --m_PendingAssets;
+                    if (m_PendingAssets == 0) { CreateField(); }
                 };
             }
+        }
+
+        void CreateField()
+        {
+            m_Field = new TreeField();
+            m_Field.Load(treeSectors, m_LoadedAssets, SampleOcclusionHeight(), OcclusionHeightRes, transform.position, terrainData.size);
+            m_LoadedAssets = null;
+        }
+
+        void UnloadPendingAssets()
+        {
+            if (m_LoadedAssets == null) { return; }
+            for (int i = 0; i < m_LoadedAssets.Length; ++i)
+            {
+                if (m_LoadedAssets[i] != null) { Resources.UnloadAsset(m_LoadedAssets[i]); }
+            }
+            m_LoadedAssets = null;
         }
 
 #if UNITY_EDITOR
@@ -261,43 +242,15 @@ namespace Landscape.FoliagePipeline
             terrainData = terrain.terrainData;
             int size = terrainData.heightmapResolution - 1;
             boundSector = new BoundSector(0, size, 0, transform.position, terrainData.bounds, false);
-            if (treeSectors == null) { return; }
-            int expected = numSection * numSection;
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (treeSectors[i] == null) { continue; }
-                if (treeSectors[i].boundSector != null && treeSectors[i].boundSector.sections != null && treeSectors[i].boundSector.sections.Length == expected)
-                {
-                    continue;
-                }
-                treeSectors[i].RebuildSpatialGrid(numSection, size, transform.position, terrainData.bounds);
-            }
-        }
-
-        public void BakeAfterTransforms()
-        {
-            if (treeSectors == null) { return; }
-            terrain = GetComponent<Terrain>();
-            terrainData = terrain.terrainData;
-            int size = terrainData.heightmapResolution - 1;
-            Aabb terrainBound = terrainData.bounds;
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                treeSectors[i].BakeCells(numSection, size, transform.position, terrainBound);
-            }
-            EncapsulateComponentBound();
         }
 
         private void DrawBounds()
         {
             if (showBounds == false || Application.isPlaying == false || this.enabled == false || this.gameObject.activeSelf == false) return;
-            if (boundSector == null || treeSectors == null) { return; }
+            if (boundSector == null) { return; }
             Geometry.DrawBound(boundSector.bound, Color.white);
-            if (boundsMode == TreeBoundsMode.Component) { return; }
-            foreach (TreeSector treeSector in treeSectors)
-            {
-                if (treeSector != null) { treeSector.DrawBounds(boundsMode, debugCamera); }
-            }
+            if (boundsMode == TreeBoundsMode.Component || !hasField) { return; }
+            m_Field.DrawBounds(boundsMode, debugCamera);
         }
 
         protected virtual void OnDrawGizmosSelected()
@@ -313,61 +266,25 @@ namespace Landscape.FoliagePipeline
         public void ClearVisibilitySnapshot()
         {
             m_SnapshotRequested = false;
-            if (treeSectors == null) { return; }
-            for (int i = 0; i < treeSectors.Length; ++i) { treeSectors[i]?.ClearVisibilitySnapshot(); }
+            if (m_Field != null) { m_Field.ClearSnapshot(); }
         }
 
         public void CaptureVisibilitySnapshot(CommandBuffer cmdBuffer, Camera camera)
         {
-            if (!m_SnapshotRequested || !m_RuntimeReady || !m_Resident || camera == null) { return; }
+            if (!m_SnapshotRequested || !hasField) { return; }
             Camera targetCamera = debugCamera != null ? debugCamera : Camera.main;
             if (targetCamera != null && targetCamera != camera) { return; }
             if (targetCamera == null && camera.cameraType != CameraType.Game) { return; }
-            if (treeSectors == null) { return; }
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (m_SectorReady[i]) { treeSectors[i].CaptureVisibilitySnapshot(cmdBuffer, camera); }
-            }
+            m_Field.CaptureSnapshot(cmdBuffer, camera);
             m_SnapshotRequested = false;
         }
 
         public string VisibilitySnapshotSummary()
         {
-            if (treeSectors == null) { return "No loaded tree sectors."; }
-            var summary = new System.Text.StringBuilder();
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (!m_RuntimeReady || m_SectorReady == null || !m_SectorReady[i]) { continue; }
-                summary.Append("Tree ").Append(treeSectors[i].treeIndex).Append(": ")
-                    .Append(treeSectors[i].VisibilitySnapshotSummary()).Append('\n');
-                if (treeSectors[i].treeIndex == debugTreeIndex && debugCandidateIndex >= 0)
-                {
-                    summary.Append(treeSectors[i].VisibilitySnapshotCandidate(debugCandidateIndex)).Append('\n');
-                    summary.Append(treeSectors[i].VisibilitySnapshotGpuRejections(12)).Append('\n');
-                }
-            }
-            return summary.Length == 0 ? "Tree assets are loading." : summary.ToString();
+            if (m_LoadedAssets != null || (m_Field != null && !m_Field.isReady)) { return "Tree assets are loading."; }
+            return hasField ? m_Field.SnapshotSummary(debugTreeIndex, debugCandidateIndex) : "No resident tree candidates.";
         }
 #endif
-
-        public void EncapsulateComponentBound()
-        {
-            if (terrainData == null) { return; }
-            if (boundSector == null)
-            {
-                int size = terrainData.heightmapResolution - 1;
-                boundSector = new BoundSector(0, size, 0, transform.position, terrainData.bounds, false);
-            }
-            Aabb bound = boundSector.bound;
-            if (treeSectors == null) { return; }
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                TreeSector sector = treeSectors[i];
-                if (sector == null || !sector.hasPackedBound) { continue; }
-                bound.Encapsulate(sector.packedBound);
-            }
-            boundSector.bound = bound;
-        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         TreeViewSettings ResolveViewSettings()
@@ -388,66 +305,38 @@ namespace Landscape.FoliagePipeline
 
         internal void ReleaseRendererViews()
         {
-            if (treeSectors == null) { return; }
-            for (int i = 0; i < treeSectors.Length; ++i) { treeSectors[i]?.ReleaseViews(); }
+            if (m_Field != null) { m_Field.ReleaseViews(); }
         }
 
         internal bool UsesHzb(FoliageRenderSettings settings)
         {
-            if (!m_RuntimeReady || !m_Resident || treeSectors == null) { return false; }
-            TreeOcclusionMode occlusion = ResolveOcclusion(settings);
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (m_SectorReady[i] && treeSectors[i].UsesHzb(occlusion)) { return true; }
-            }
-            return false;
+            return hasField && m_Field.actualBackend == TreeVisibilityBackend.GPU && (ResolveOcclusion(settings) & TreeOcclusionMode.Hzb) != 0;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Cull(CommandBuffer cmdBuffer, in FoliageView view, in NativeList<JobHandle> taskHandles)
         {
-            if (!m_RuntimeReady || !m_Resident || treeSectors == null) { return; }
-            TreeViewSettings viewSettings = ResolveViewSettings();
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (m_SectorReady[i])
-                {
-                    FoliageView sectorView = view;
-                    if (!CastMainShadows(m_RenderSettings)) { sectorView.shadowPlaneCounts = default; }
-                    treeSectors[i].Cull(cmdBuffer, sectorView, viewSettings, taskHandles);
-                }
-            }
+            if (!hasField || view.isShadow) { return; }
+            FoliageView fieldView = view;
+            if (!CastMainShadows(m_RenderSettings)) { fieldView.shadowPlaneCounts = default; }
+            m_Field.Cull(cmdBuffer, fieldView, ResolveViewSettings(), taskHandles);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Pack(CommandBuffer cmdBuffer, in FoliageView view)
         {
-            if (!m_RuntimeReady || !m_Resident || treeSectors == null) { return; }
-            TreeViewSettings viewSettings = ResolveViewSettings();
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (m_SectorReady[i])
-                {
-                    treeSectors[i].Pack(cmdBuffer, view, viewSettings);
+            if (!hasField || view.isShadow) { return; }
+            m_Field.Pack(cmdBuffer, view);
 #if UNITY_EDITOR
-                    Camera boundsCamera = debugCamera != null ? debugCamera : Camera.main;
-                    if (showBounds && boundsMode == TreeBoundsMode.Instances && !view.isShadow && view.camera == boundsCamera)
-                    {
-                        treeSectors[i].CaptureBounds(view.camera);
-                    }
+            Camera boundsCamera = debugCamera != null ? debugCamera : Camera.main;
+            if (showBounds && boundsMode == TreeBoundsMode.Instances && view.camera == boundsCamera) { m_Field.CaptureBounds(view.camera); }
 #endif
-                }
-            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Draw(CommandBuffer cmdBuffer, in FoliageView view, in FoliageDrawPass pass)
         {
-            if (!m_RuntimeReady || !m_Resident || treeSectors == null) { return; }
-            for (int i = 0; i < treeSectors.Length; ++i)
-            {
-                if (m_SectorReady[i]) { treeSectors[i].Draw(cmdBuffer, view, pass, m_PropertyBlock); }
-            }
+            if (hasField) { m_Field.Draw(cmdBuffer, view, pass, m_PropertyBlock); }
         }
     }
 }

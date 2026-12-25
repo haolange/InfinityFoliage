@@ -60,55 +60,6 @@ namespace Landscape.FoliagePipeline
 #endif
 
     [BurstCompile]
-    internal struct TreeCacheMasksJob : IJob
-    {
-        [ReadOnly] public NativeArray<ulong> source;
-        [ReadOnly] public NativeArray<float> sourceWeights;
-        [ReadOnly] public NativeArray<int> sourceLods;
-        public NativeArray<int> lods;
-        public NativeArray<ulong> masks;
-        public NativeArray<float> weights;
-
-        public void Execute()
-        {
-            masks.CopyFrom(source);
-            weights.CopyFrom(sourceWeights);
-            lods.CopyFrom(sourceLods);
-        }
-    }
-
-    [BurstCompile]
-    internal struct TreeFilterMasksJob : IJob
-    {
-        public uint visibilityBit;
-        [ReadOnly] public NativeArray<uint> visibility;
-        [ReadOnly] public NativeArray<ulong> source;
-        public NativeArray<ulong> masks;
-        public NativeArray<ulong> chunks;
-
-        public void Execute()
-        {
-            int chunkCount = chunks.Length;
-            for (int c = 0; c < chunkCount; ++c)
-            {
-                ulong visible = 0;
-                int start = c * 64;
-                int count = math.min(64, visibility.Length - start);
-                for (int b = 0; b < count; ++b)
-                {
-                    if ((visibility[start + b] & visibilityBit) != 0) { visible |= 1UL << b; }
-                }
-                chunks[c] = visible;
-                for (int slot = 0; slot < source.Length / chunkCount; ++slot)
-                {
-                    int index = slot * chunkCount + c;
-                    masks[index] = source[index] & visible;
-                }
-            }
-        }
-    }
-
-    [BurstCompile]
     public unsafe struct GrassPageScatterJob : IJobParallelFor
     {
         [ReadOnly]
@@ -304,19 +255,106 @@ namespace Landscape.FoliagePipeline
         }
     }
 
-    [BurstCompile]
-    public struct TreeCellTerrainJob : IJobParallelFor
+    internal unsafe struct TreeSource
     {
+        [NativeDisableUnsafePtrRestriction]
+        public InstanceTransform* transforms;
+        public int first;
+    }
+
+    [BurstCompile]
+    internal unsafe struct TreeBuildChunksJob : IJobParallelFor
+    {
+        [ReadOnly]
+        public NativeArray<TreeSource> sources;
+
+        [ReadOnly]
+        public NativeArray<TreeSpecies> species;
+
+        public NativeArray<TreeChunk> chunks;
+
+        [WriteOnly]
+        [NativeDisableParallelForRestriction]
+        public NativeArray<TreeElement> elements;
+
+        public void Execute(int index)
+        {
+            TreeChunk chunk = chunks[index];
+            TreeSource source = sources[chunk.species];
+            Aabb bound = species[chunk.species].bound;
+            float3 min = new float3(float.MaxValue);
+            float3 max = new float3(-float.MaxValue);
+            for (int i = chunk.first; i < chunk.first + chunk.count; ++i)
+            {
+                InstanceTransform transform = source.transforms[i - source.first];
+                float4x4 rows = math.transpose(float4x4.TRS(transform.position, quaternion.EulerXYZ(transform.rotation), transform.scale));
+                TreeElement element;
+                element.rowX = rows.c0;
+                element.rowY = rows.c1;
+                element.rowZ = rows.c2;
+                elements[i] = element;
+                Aabb box = Geometry.CalculateWorldBound(bound, element);
+                min = math.min(min, box.min);
+                max = math.max(max, box.max);
+            }
+            chunk.box.SetMinMax(min, max);
+            chunks[index] = chunk;
+        }
+    }
+
+    [BurstCompile]
+    internal struct TreeBuildCellsJob : IJobParallelFor
+    {
+        [ReadOnly]
+        public NativeArray<int3> cellRanges;
+
+        [ReadOnly]
+        public NativeArray<TreeSpecies> species;
+
+        [ReadOnly]
+        public NativeArray<TreeElement> elements;
+
+        [WriteOnly]
+        public NativeArray<Aabb> cells;
+
+        [WriteOnly]
+        [NativeDisableParallelForRestriction]
+        public NativeArray<int> instanceCell;
+
+        public void Execute(int cell)
+        {
+            int3 range = cellRanges[cell];
+            Aabb bound = species[range.z].bound;
+            float3 min = new float3(float.MaxValue);
+            float3 max = new float3(-float.MaxValue);
+            for (int i = range.x; i < range.x + range.y; ++i)
+            {
+                Aabb box = Geometry.CalculateWorldBound(bound, elements[i]);
+                min = math.min(min, box.min);
+                max = math.max(max, box.max);
+                instanceCell[i] = cell;
+            }
+            Aabb cellBox = default;
+            cellBox.SetMinMax(min, max);
+            cells[cell] = cellBox;
+        }
+    }
+
+    [BurstCompile]
+    public unsafe struct TreeCullCellsJob : IJobParallelFor
+    {
+        public int planeCount;
         public int heightRes;
+        public float maxDistance;
         public float3 viewOrigin;
         public float3 terrainPos;
         public float3 terrainSize;
 
-        [ReadOnly]
-        public NativeArray<byte> cellVisible;
+        [NativeDisableUnsafePtrRestriction]
+        public FrustumPlane* planes;
 
         [ReadOnly]
-        public NativeArray<BoundSection> cellBounds;
+        public NativeArray<Aabb> cells;
 
         [ReadOnly]
         public NativeArray<float> heights;
@@ -326,31 +364,31 @@ namespace Landscape.FoliagePipeline
 
         public void Execute(int cell)
         {
-            if (cellVisible[cell] == 0)
+            Aabb box = cells[cell];
+            float3 pivot = box.center + new float3(0, box.extents.y, 0);
+            if (!Geometry.InsidePlanes(box, planes, planeCount) || math.distancesq(viewOrigin, pivot) > Geometry.Squared(maxDistance * 1.5f))
             {
                 cellFlags[cell] = 0;
                 return;
             }
-            bool hasTerrainHeight = heightRes > 1 && heights.Length >= heightRes * heightRes;
-            bool occluded = hasTerrainHeight && TerrainOccludes(cellBounds[cell].boundBox) != 0;
-            cellFlags[cell] = occluded ? FoliageLogic.CellFrustum : FoliageLogic.CellVisible;
+            cellFlags[cell] = heightRes > 1 && TerrainOccludes(box) ? FoliageLogic.CellFrustum : FoliageLogic.CellVisible;
         }
 
-        public int TerrainOccludes(Aabb box)
+        bool TerrainOccludes(in Aabb box)
         {
             float3 min = box.min;
             float3 max = box.max;
             for (int corner = 0; corner < 5; ++corner)
             {
-                float targetX = corner == 4 ? (min.x + max.x) * 0.5f : ((corner & 1) == 0 ? min.x : max.x);
-                float targetZ = corner == 4 ? (min.z + max.z) * 0.5f : ((corner & 2) == 0 ? min.z : max.z);
+                float targetX = corner == 4 ? box.center.x : ((corner & 1) == 0 ? min.x : max.x);
+                float targetZ = corner == 4 ? box.center.z : ((corner & 2) == 0 ? min.z : max.z);
                 float dx = targetX - viewOrigin.x;
                 float dz = targetZ - viewOrigin.z;
                 float boxDist = math.sqrt((dx * dx) + (dz * dz));
-                if (boxDist < 0.5f) { return 0; }
+                if (boxDist < 0.5f) { return false; }
 
                 float boxTopSlope = (max.y - viewOrigin.y) / boxDist;
-                int blocked = 0;
+                bool blocked = false;
                 for (int s = 1; s < 8; ++s)
                 {
                     float t = s / 8.0f;
@@ -358,14 +396,14 @@ namespace Landscape.FoliagePipeline
                     if (dist < 1f) { continue; }
                     float height = SampleHeight(viewOrigin.x + (dx * t), viewOrigin.z + (dz * t));
                     float terrainSlope = (height - viewOrigin.y) / dist;
-                    if (terrainSlope > boxTopSlope + 0.1f) { blocked = 1; break; }
+                    if (terrainSlope > boxTopSlope + 0.1f) { blocked = true; break; }
                 }
-                if (blocked == 0) { return 0; }
+                if (!blocked) { return false; }
             }
-            return 1;
+            return true;
         }
 
-        float SampleHeight(float worldX, float worldZ)
+        float SampleHeight(in float worldX, in float worldZ)
         {
             float u = terrainSize.x > 0.0001f ? (worldX - terrainPos.x) / terrainSize.x : 0f;
             float v = terrainSize.z > 0.0001f ? (worldZ - terrainPos.z) / terrainSize.z : 0f;
@@ -374,10 +412,8 @@ namespace Landscape.FoliagePipeline
             float fz = v * (heightRes - 1);
             int x0 = (int)fx;
             int z0 = (int)fz;
-            int x1 = x0 + 1;
-            int z1 = z0 + 1;
-            if (x1 >= heightRes) { x1 = heightRes - 1; }
-            if (z1 >= heightRes) { z1 = heightRes - 1; }
+            int x1 = math.min(x0 + 1, heightRes - 1);
+            int z1 = math.min(z0 + 1, heightRes - 1);
             float tx = fx - x0;
             float tz = fz - z0;
             float h00 = heights[(z0 * heightRes) + x0];
@@ -389,421 +425,350 @@ namespace Landscape.FoliagePipeline
     }
 
     [BurstCompile]
-    public unsafe struct TreeCullLodJob : IJobParallelFor
+    public unsafe struct TreeCullChunksJob : IJobParallelFor
     {
-        [NativeDisableUnsafePtrRestriction] public FrustumPlane* shadowPlanes;
+        public int planeCount;
         public int4 shadowPlaneCounts;
-        [ReadOnly] public NativeArray<BoundSection> sections;
-        [NativeDisableParallelForRestriction] public NativeArray<uint> visibility;
         public float maxDistance;
         public float3 viewOrigin;
-        public float3 lodHoldOrigin;
-        public float3 lodNowOrigin;
-        public float4x4 lodHoldProj;
-        public float4x4 lodNowProj;
         public float lodHysteresis;
-        public int distanceMode;
-        public int temporalStep;
+        public float fadeWidth;
+        public bool distanceMode;
+        public bool allowFade;
+        public bool reset;
+        public bool activateAll;
+
+        [NativeDisableUnsafePtrRestriction]
+        public FrustumPlane* planes;
+
+        [NativeDisableUnsafePtrRestriction]
+        public FrustumPlane* shadowPlanes;
 
         [ReadOnly]
-        public NativeArray<byte> cellFlags;
+        public NativeArray<TreeChunk> chunks;
+
+        [ReadOnly]
+        public NativeArray<TreeSpecies> species;
+
+        [ReadOnly]
+        public NativeArray<TreeElement> elements;
 
         [ReadOnly]
         public NativeArray<int> instanceCell;
 
         [ReadOnly]
-        public NativeArray<Aabb> bounds;
-
-        [ReadOnly]
         public NativeArray<float> lodScreenSizes;
 
         [ReadOnly]
-        [NativeDisableUnsafePtrRestriction]
-        public FrustumPlane* planes;
-
-        [WriteOnly]
-        public NativeArray<ulong> chunkMasks;
-
-        [NativeDisableParallelForRestriction]
-        public NativeArray<int> lodHold;
+        public NativeArray<byte> cellFlags;
 
         [ReadOnly]
-        public NativeArray<int> lodStable;
+        public NativeArray<TreeFade> fades;
+
+        public NativeArray<byte> chunkViews;
+
+        [WriteOnly]
+        public NativeArray<byte> chunkChanges;
 
         [NativeDisableParallelForRestriction]
-        public NativeArray<int> lodNow;
+        public NativeArray<uint> lodState;
 
-        [NativeDisableParallelForRestriction]
-        public NativeArray<float> lodScreenSqr;
-
-        public void Execute(int chunk)
+        // A chunk that just lost its last view is processed once more so its counts and LOD state clear.
+        public void Execute(int index)
         {
-            int candidateBase = chunk * 64;
-            int remain = bounds.Length - candidateBase;
-            int count = remain > 64 ? 64 : (remain < 0 ? 0 : remain);
-            ulong mask = 0;
+            TreeChunk chunk = chunks[index];
+            uint candidates = ChunkViews(chunk);
+            bool active = candidates != 0 || (chunkViews[index] & FoliageLogic.TreeViewMask) != 0 || activateAll;
+            chunkViews[index] = (byte)(active ? candidates | FoliageLogic.TreeChunkActive : 0u);
+            chunkChanges[index] = 0;
+            if (!active) { return; }
 
-            if (count <= 0)
+            TreeSpecies chunkSpecies = species[chunk.species];
+            TreeFade fade = fades[chunk.species];
+            float* lodSizes = (float*)lodScreenSizes.GetUnsafeReadOnlyPtr() + (chunk.species * FoliageLogic.MaxTreeLod);
+            byte changed = 0;
+            for (int i = chunk.first; i < chunk.first + chunk.count; ++i)
             {
-                chunkMasks[chunk] = 0;
-                return;
-            }
-
-            int firstCell = instanceCell[candidateBase];
-            int lastCell = instanceCell[candidateBase + count - 1];
-            int activeCell = 0;
-            for (int cell = firstCell; cell <= lastCell; ++cell)
-            {
-                if (cellFlags[cell] != FoliageLogic.CellVisible) { continue; }
-                activeCell = 1;
-                break;
-            }
-            if (activeCell == 0 && math.all(shadowPlaneCounts == 0))
-            {
-                for (int bit = 0; bit < count; ++bit)
+                int stable = reset ? -1 : FoliageLogic.LodStable(lodState[i]);
+                int hold = -1;
+                int now = -1;
+                uint weight = 0;
+                Aabb box = Geometry.CalculateWorldBound(chunkSpecies.bound, elements[i]);
+                uint views = candidates == 0 ? 0u : InstanceViews(box, candidates, instanceCell[i]);
+                if (views != 0)
                 {
-                    if (visibility.IsCreated) { visibility[candidateBase + bit] = 0; }
-                    lodHold[candidateBase + bit] = -1;
-                    lodNow[candidateBase + bit] = -1;
-                }
-                chunkMasks[chunk] = 0;
-                return;
-            }
-
-            int currentCell = -1;
-            int currentCellVisible = 0;
-
-            for (int bit = 0; bit < count; ++bit)
-            {
-                int index = candidateBase + bit;
-                int cell = instanceCell[index];
-                if (cell != currentCell)
-                {
-                    currentCell = cell;
-                    currentCellVisible = cellFlags[cell] == FoliageLogic.CellVisible ? 1 : 0;
-                }
-                Aabb box = bounds[index];
-                int visible = currentCellVisible;
-                float2 distRadius = new float2(0, 0);
-                for (int planeIndex = 0; planeIndex < 6; ++planeIndex)
-                {
-                    ref FrustumPlane plane = ref planes[planeIndex];
-                    distRadius.x = math.dot(plane.normalDist.xyz, box.center) + plane.normalDist.w;
-                    distRadius.y = math.dot(math.abs(plane.normalDist.xyz), box.extents);
-                    visible = math.select(visible, 0, distRadius.x + distRadius.y < 0);
-                }
-                visible = math.select(visible, 0, math.distance(viewOrigin, box.center) > maxDistance);
-                uint flags = visible != 0 ? 1u : 0u;
-                for (int cascade = 0; cascade < 4; ++cascade)
-                {
-                    int planeCount = shadowPlaneCounts[cascade];
-                    if (planeCount == 0) { continue; }
-                    FrustumPlane* casterPlanes = shadowPlanes + cascade * TreeVisibilityGpu.MaxPlanes;
-                    if (CasterVisible(sections[cell].boundBox, casterPlanes, planeCount) && CasterVisible(box, casterPlanes, planeCount))
+                    float screen = Geometry.ComputeBoundsScreenRadiusSquared(box, fade.now);
+                    if (distanceMode)
                     {
-                        flags |= 2u << cascade;
+                        hold = FoliageLogic.ComputeDistanceLod(screen, lodSizes, chunkSpecies.lodCount, allowFade ? chunkSpecies.ditherMask : 0u, fadeWidth, out now, out weight);
+                        stable = now;
+                    }
+                    else
+                    {
+                        hold = FoliageLogic.ComputeLodIndexHysteresis(Geometry.ComputeBoundsScreenRadiusSquared(box, fade.hold), lodSizes, chunkSpecies.lodCount, stable, lodHysteresis);
+                        now = FoliageLogic.ComputeLodIndexHysteresis(screen, lodSizes, chunkSpecies.lodCount, stable, lodHysteresis);
+                        if (allowFade && chunkSpecies.ditherMask != 0 && stable >= 0)
+                        {
+                            hold = stable;
+                            now = math.clamp(now, stable - 1, stable + 1);
+                        }
+                        if (FoliageLogic.FadePair(hold, now, chunkSpecies.ditherMask)) { changed = 1; }
                     }
                 }
-                if (visibility.IsCreated) { visibility[index] = flags; }
-                if (flags == 0)
-                {
-                    lodHold[index] = -1;
-                    lodNow[index] = -1;
-                    continue;
-                }
-
-                mask |= 1UL << bit;
-                float radius = math.max(math.max(math.abs(box.extents.x), math.abs(box.extents.y)), math.abs(box.extents.z));
-                if (distanceMode != 0)
-                {
-                    float screenSqr = ScreenRadiusSqr(box.center, radius, viewOrigin, lodNowProj);
-                    lodHold[index] = -1;
-                    lodNow[index] = FoliageLogic.ComputeLodIndex(screenSqr, lodScreenSizes);
-                    lodScreenSqr[index] = screenSqr;
-                }
-                else
-                {
-                    int previous = lodStable[index];
-                    lodHold[index] = FoliageLogic.ComputeLodIndexHysteresis(ScreenRadiusSqr(box.center, radius, lodHoldOrigin, lodHoldProj), lodScreenSizes, previous, lodHysteresis);
-                    lodNow[index] = FoliageLogic.ComputeLodIndexHysteresis(ScreenRadiusSqr(box.center, radius, lodNowOrigin, lodNowProj), lodScreenSizes, previous, lodHysteresis);
-                    if (temporalStep != 0 && previous >= 0)
-                    {
-                        lodHold[index] = previous;
-                        lodNow[index] = math.clamp(lodNow[index], previous - 1, previous + 1);
-                    }
-                }
+                lodState[i] = FoliageLogic.PackLodState(hold, now, stable, views, weight);
             }
-
-            chunkMasks[chunk] = mask;
+            chunkChanges[index] = changed;
         }
 
-        static bool CasterVisible(in Aabb box, FrustumPlane* source, int count)
+        uint ChunkViews(in TreeChunk chunk)
         {
-            for (int p = 0; p < count; ++p)
+            uint views = CasterViews(chunk.box, FoliageLogic.TreeViewMask);
+            float3 nearest = math.clamp(viewOrigin, chunk.box.min, chunk.box.max);
+            if (!Geometry.InsidePlanes(chunk.box, planes, planeCount) || math.distancesq(viewOrigin, nearest) > maxDistance * maxDistance) { return views; }
+            int lastCell = instanceCell[chunk.first + chunk.count - 1];
+            for (int cell = instanceCell[chunk.first]; cell <= lastCell; ++cell)
             {
-                float4 plane = source[p].normalDist;
-                if (math.dot(plane.xyz, box.center) + plane.w + math.dot(math.abs(plane.xyz), box.extents) < 0f) { return false; }
+                if (cellFlags[cell] == FoliageLogic.CellVisible) { return views | 1u; }
             }
-            return true;
+            return views;
         }
 
-        float ScreenRadiusSqr(float3 center, float radius, float3 origin, float4x4 projection)
+        uint InstanceViews(in Aabb box, in uint candidates, in int cell)
         {
-            return Geometry.ComputeBoundsScreenRadiusSquared(radius, center, origin, projection);
+            uint views = CasterViews(box, candidates);
+            if ((candidates & 1u) != 0 && cellFlags[cell] == FoliageLogic.CellVisible && Geometry.InsidePlanes(box, planes, planeCount) &&
+                math.distancesq(viewOrigin, box.center) <= maxDistance * maxDistance) { views |= 1u; }
+            return views;
+        }
+
+        // Bit 0 is the camera; bit 1 + n is shadow cascade n.
+        uint CasterViews(in Aabb box, in uint candidates)
+        {
+            uint views = 0;
+            for (int cascade = 0; cascade < 4; ++cascade)
+            {
+                if (shadowPlaneCounts[cascade] == 0 || (candidates & (2u << cascade)) == 0) { continue; }
+                if (Geometry.InsidePlanes(box, shadowPlanes + (cascade * TreeVisibilityGpu.MaxPlanes), shadowPlaneCounts[cascade])) { views |= 2u << cascade; }
+            }
+            return views;
         }
     }
 
     [BurstCompile]
     public struct TreeAdvanceFadeJob : IJob
     {
-        public int hardCut;
-        public int advance;
-        public int ditherEnabled;
+        public bool commitAll;
+        public bool advance;
         public float step;
 
         [ReadOnly]
-        public NativeArray<int> lodHold;
+        public NativeArray<TreeSpecies> species;
 
         [ReadOnly]
-        public NativeArray<int> lodNow;
+        public NativeArray<byte> chunkChanges;
 
-        [ReadOnly]
-        public NativeArray<byte> lodDither;
-
-        public NativeArray<int> lodStable;
-        public NativeArray<float> fadeState;
+        public NativeArray<TreeFade> fades;
 
         public void Execute()
         {
-            float alpha = fadeState[0];
-            bool fading = fadeState[1] != 0f;
-            bool commit = hardCut != 0;
-            if (!commit && advance != 0)
+            for (int i = 0; i < species.Length; ++i)
             {
-                if (fading)
+                TreeFade fade = fades[i];
+                bool commit = commitAll;
+                if (!commit && advance)
                 {
-                    alpha = math.min(1f, alpha + step);
-                    commit = alpha >= 1f;
+                    if (fade.fading != 0)
+                    {
+                        fade.alpha = math.min(1f, fade.alpha + step);
+                        commit = fade.alpha >= 1f;
+                    }
+                    else if (Changed(species[i]))
+                    {
+                        fade.alpha = 0f;
+                        fade.fading = 1;
+                    }
+                    else { commit = true; }
                 }
-                else if (StartsFade())
+                if (commit)
                 {
-                    fading = true;
-                    alpha = 0f;
+                    fade.hold = fade.now;
+                    fade.alpha = 1f;
+                    fade.fading = 0;
                 }
-                else
-                {
-                    commit = true;
-                }
+                fade.commit = commit ? 1u : 0u;
+                fades[i] = fade;
             }
-            if (commit)
-            {
-                for (int i = 0; i < lodNow.Length; ++i)
-                {
-                    if (lodNow[i] >= 0) { lodStable[i] = lodNow[i]; }
-                }
-                fading = false;
-                alpha = 1f;
-            }
-            fadeState[0] = alpha;
-            fadeState[1] = fading ? 1f : 0f;
-            fadeState[2] = commit ? 1f : 0f;
         }
 
-        bool StartsFade()
+        bool Changed(in TreeSpecies tree)
         {
-            if (ditherEnabled == 0) { return false; }
-            for (int i = 0; i < lodNow.Length; ++i)
+            for (int i = tree.firstChunk; i < tree.firstChunk + tree.chunkCount; ++i)
             {
-                int now = lodNow[i];
-                int hold = lodHold[i];
-                if (now < 0 || hold < 0) { continue; }
-                int delta = hold - now;
-                if (delta < 0) { delta = -delta; }
-                if (delta == 1 && lodDither[hold] != 0 && lodDither[now] != 0) { return true; }
+                if (chunkChanges[i] != 0) { return true; }
             }
             return false;
         }
     }
 
     [BurstCompile]
-    public struct TreeEmitLodMasksJob : IJob
+    public unsafe struct TreeEmitCountsJob : IJobParallelFor
     {
-        public int allowDither;
-        public int instanceCount;
+        public int viewCount;
+        public int countsPerView;
+        public bool distanceMode;
+        public bool allowFade;
 
         [ReadOnly]
-        public NativeArray<ulong> chunkMasks;
+        public NativeArray<TreeChunk> chunks;
 
         [ReadOnly]
-        public NativeArray<int> lodHold;
+        public NativeArray<TreeSpecies> species;
 
         [ReadOnly]
-        public NativeArray<int> lodNow;
+        public NativeArray<TreeFade> fades;
 
         [ReadOnly]
-        public NativeArray<byte> lodDither;
+        public NativeArray<byte> chunkViews;
 
-        [ReadOnly]
-        public NativeArray<float> fadeState;
+        [NativeDisableParallelForRestriction]
+        public NativeArray<uint> lodState;
 
-        public NativeArray<ulong> bucketMasks;
-        public NativeArray<int> bucketCounts;
+        [WriteOnly]
+        [NativeDisableParallelForRestriction]
+        public NativeArray<int> counts;
 
-        public void Execute()
+        public void Execute(int index)
         {
-            int chunkCount = chunkMasks.Length;
-            int lodCount = lodDither.Length;
-            int ditherEnabled = allowDither != 0 && fadeState[1] != 0f ? 1 : 0;
-            for (int i = 0; i < bucketMasks.Length; ++i) { bucketMasks[i] = 0; }
-            for (int i = 0; i < bucketCounts.Length; ++i) { bucketCounts[i] = 0; }
-            for (int chunk = 0; chunk < chunkCount; ++chunk)
+            if (chunkViews[index] == 0) { return; }
+            TreeChunk chunk = chunks[index];
+            TreeSpecies chunkSpecies = species[chunk.species];
+            TreeFade fade = fades[chunk.species];
+            uint* states = (uint*)lodState.GetUnsafePtr();
+            if (!distanceMode && fade.commit != 0)
             {
-                int candidateBase = chunk * 64;
-                int remain = instanceCount - candidateBase;
-                int count = remain > 64 ? 64 : (remain < 0 ? 0 : remain);
-                ulong vis = chunkMasks[chunk];
-                for (int bit = 0; bit < count; ++bit)
+                for (int i = chunk.first; i < chunk.first + chunk.count; ++i) { states[i] = FoliageLogic.CommitLodState(states[i]); }
+            }
+            ulong* lodMasks = stackalloc ulong[FoliageLogic.MaxTreeLod * FoliageLogic.LodBucketCount];
+            ulong* viewMasks = stackalloc ulong[FoliageLogic.MaxTreeView];
+            FoliageLogic.GatherTreeMasks(chunk, chunkSpecies.ditherMask, allowFade && (distanceMode || fade.fading != 0), states, lodMasks, viewMasks);
+            int localChunk = chunkSpecies.firstCount + index - chunkSpecies.firstChunk;
+            for (int view = 0; view < viewCount; ++view)
+            {
+                for (int segment = 0; segment < chunkSpecies.lodCount * FoliageLogic.LodBucketCount; ++segment)
                 {
-                    if ((vis & (1UL << bit)) == 0) { continue; }
-                    int index = candidateBase + bit;
-                    int now = lodNow[index];
-                    if (now < 0 || now >= lodCount) { continue; }
-                    int hold = lodHold[index];
-                    if (hold < 0 || hold >= lodCount) { hold = now; }
-
-                    int delta = hold - now;
-                    if (delta < 0) { delta = -delta; }
-                    ulong bitMask = 1UL << bit;
-                    if (ditherEnabled == 0 || delta != 1 || lodDither[hold] == 0 || lodDither[now] == 0)
-                    {
-                        Emit(FoliageLogic.BucketSlot(now, LodBucket.Stable), chunk, chunkCount, bitMask);
-                        continue;
-                    }
-                    Emit(FoliageLogic.BucketSlot(hold, LodBucket.FadeOut), chunk, chunkCount, bitMask);
-                    Emit(FoliageLogic.BucketSlot(now, LodBucket.FadeIn), chunk, chunkCount, bitMask);
+                    counts[(view * countsPerView) + (segment * chunkSpecies.chunkCount) + localChunk] = math.countbits(lodMasks[segment] & viewMasks[view]);
                 }
             }
-        }
-
-        void Emit(in int slot, in int chunk, in int chunkCount, in ulong bitMask)
-        {
-            int maskIndex = (slot * chunkCount) + chunk;
-            bucketMasks[maskIndex] = bucketMasks[maskIndex] | bitMask;
-            bucketCounts[slot] = bucketCounts[slot] + 1;
         }
     }
 
     [BurstCompile]
-    public struct TreeEmitDistanceMasksJob : IJob
+    public struct TreePrefixJob : IJob
     {
-        public int ditherEnabled;
-        public int instanceCount;
-        public float fadeWidth;
+        public int viewCount;
 
         [ReadOnly]
-        public NativeArray<ulong> chunkMasks;
+        public NativeArray<TreeSpecies> species;
 
         [ReadOnly]
-        public NativeArray<int> lodNow;
+        public NativeArray<int> counts;
 
-        [ReadOnly]
-        public NativeArray<float> screenSqr;
+        [WriteOnly]
+        public NativeArray<int> offsets;
 
-        [ReadOnly]
-        public NativeArray<float> lodScreenSizes;
-
-        [ReadOnly]
-        public NativeArray<byte> lodDither;
-
-        public NativeArray<ulong> bucketMasks;
-        public NativeArray<int> bucketCounts;
-        public NativeArray<float> lodWeight;
+        [WriteOnly]
+        public NativeArray<int2> segments;
 
         public void Execute()
         {
-            int chunkCount = chunkMasks.Length;
-            int lodCount = lodDither.Length;
-            for (int i = 0; i < bucketMasks.Length; ++i) { bucketMasks[i] = 0; }
-            for (int i = 0; i < bucketCounts.Length; ++i) { bucketCounts[i] = 0; }
-            for (int chunk = 0; chunk < chunkCount; ++chunk)
+            int running = 0;
+            int index = 0;
+            int segment = 0;
+            for (int view = 0; view < viewCount; ++view)
             {
-                int candidateBase = chunk * 64;
-                int remain = instanceCount - candidateBase;
-                int count = remain > 64 ? 64 : (remain < 0 ? 0 : remain);
-                ulong vis = chunkMasks[chunk];
-                for (int bit = 0; bit < count; ++bit)
+                for (int i = 0; i < species.Length; ++i)
                 {
-                    if ((vis & (1UL << bit)) == 0) { continue; }
-                    int index = candidateBase + bit;
-                    int lod = lodNow[index];
-                    if (lod < 0 || lod >= lodCount) { continue; }
-
-                    int pairDither = 0;
-                    if (ditherEnabled != 0 && lod + 1 < lodCount && lodDither[lod] != 0 && lodDither[lod + 1] != 0)
+                    TreeSpecies tree = species[i];
+                    for (int s = 0; s < tree.lodCount * FoliageLogic.LodBucketCount; ++s)
                     {
-                        pairDither = 1;
+                        int start = running;
+                        for (int chunk = 0; chunk < tree.chunkCount; ++chunk)
+                        {
+                            offsets[index] = running;
+                            running += counts[index];
+                            ++index;
+                        }
+                        segments[segment] = new int2(start, running - start);
+                        ++segment;
                     }
-                    DistanceFade fade = FoliageLogic.ClassifyDistanceLodAt(screenSqr[index], lodScreenSizes, fadeWidth, pairDither, lod);
-                    ulong bitMask = 1UL << bit;
-                    if (fade.lod >= 0)
-                    {
-                        Emit(FoliageLogic.BucketSlot(fade.lod, LodBucket.Stable), chunk, chunkCount, bitMask);
-                        continue;
-                    }
-                    Emit(FoliageLogic.BucketSlot(fade.fadeOutLod, LodBucket.FadeOut), chunk, chunkCount, bitMask);
-                    Emit(FoliageLogic.BucketSlot(fade.fadeInLod, LodBucket.FadeIn), chunk, chunkCount, bitMask);
-                    lodWeight[index] = fade.x;
                 }
             }
-        }
-
-        void Emit(in int slot, in int chunk, in int chunkCount, in ulong bitMask)
-        {
-            int maskIndex = (slot * chunkCount) + chunk;
-            bucketMasks[maskIndex] = bucketMasks[maskIndex] | bitMask;
-            bucketCounts[slot] = bucketCounts[slot] + 1;
         }
     }
 
     [BurstCompile]
-    public struct TreeCompactJob : IJob
+    public unsafe struct TreeCompactJob : IJobParallelFor
     {
-        public int instanceCount;
-        public int weighted;
+        public int viewCount;
+        public int countsPerView;
+        public bool distanceMode;
+        public bool allowFade;
 
         [ReadOnly]
-        public NativeArray<ulong> bucketMasks;
+        public NativeArray<TreeChunk> chunks;
 
         [ReadOnly]
-        public NativeArray<float> candidateWeights;
+        public NativeArray<TreeSpecies> species;
 
-        public NativeArray<int> indices;
-        public NativeArray<float> weights;
-        public NativeArray<int2> ranges;
+        [ReadOnly]
+        public NativeArray<TreeFade> fades;
 
-        public void Execute()
+        [ReadOnly]
+        public NativeArray<byte> chunkViews;
+
+        [ReadOnly]
+        public NativeArray<uint> lodState;
+
+        [ReadOnly]
+        public NativeArray<int> offsets;
+
+        [WriteOnly]
+        [NativeDisableParallelForRestriction]
+        public NativeArray<uint> arena;
+
+        public void Execute(int index)
         {
-            int slotCount = ranges.Length;
-            int chunkCount = slotCount > 0 ? bucketMasks.Length / slotCount : 0;
-            int written = 0;
-            for (int slot = 0; slot < slotCount; ++slot)
+            if ((chunkViews[index] & FoliageLogic.TreeViewMask) == 0) { return; }
+            TreeChunk chunk = chunks[index];
+            TreeSpecies chunkSpecies = species[chunk.species];
+            TreeFade fade = fades[chunk.species];
+            uint* states = (uint*)lodState.GetUnsafeReadOnlyPtr();
+            ulong* lodMasks = stackalloc ulong[FoliageLogic.MaxTreeLod * FoliageLogic.LodBucketCount];
+            ulong* viewMasks = stackalloc ulong[FoliageLogic.MaxTreeView];
+            FoliageLogic.GatherTreeMasks(chunk, chunkSpecies.ditherMask, allowFade && (distanceMode || fade.fading != 0), states, lodMasks, viewMasks);
+            uint temporalWeight = FoliageLogic.QuantizeFadeWeight(1f - fade.alpha);
+            int localChunk = chunkSpecies.firstCount + index - chunkSpecies.firstChunk;
+            for (int view = 0; view < viewCount; ++view)
             {
-                int start = written;
-                bool slotWeighted = weighted != 0 && (slot % FoliageLogic.LodBucketCount) != 0;
-                for (int chunk = 0; chunk < chunkCount; ++chunk)
+                for (int segment = 0; segment < chunkSpecies.lodCount * FoliageLogic.LodBucketCount; ++segment)
                 {
-                    ulong mask = bucketMasks[(slot * chunkCount) + chunk];
+                    ulong mask = lodMasks[segment] & viewMasks[view];
+                    int slot = offsets[(view * countsPerView) + (segment * chunkSpecies.chunkCount) + localChunk];
+                    bool fadeBucket = (segment % FoliageLogic.LodBucketCount) == (int)LodBucket.Fade;
                     while (mask != 0)
                     {
-                        int candidate = (chunk << 6) + math.tzcnt(mask);
+                        int instance = chunk.first + math.tzcnt(mask);
                         mask &= mask - 1;
-                        if (candidate >= instanceCount || written >= indices.Length) { continue; }
-                        indices[written] = candidate;
-                        if (slotWeighted) { weights[written] = candidateWeights[candidate]; }
-                        ++written;
+                        uint entry = (uint)instance;
+                        if (fadeBucket)
+                        {
+                            entry |= (distanceMode ? states[instance] >> 24 : temporalWeight) << 24;
+                            if (FoliageLogic.LodNow(states[instance]) == segment / FoliageLogic.LodBucketCount) { entry |= FoliageLogic.TreeEntrySide; }
+                        }
+                        arena[slot] = entry;
+                        ++slot;
                     }
                 }
-                ranges[slot] = new int2(start, written - start);
             }
         }
     }

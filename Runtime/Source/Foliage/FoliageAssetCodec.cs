@@ -2,7 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
-using Unity.Mathematics;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 
 namespace Landscape.FoliagePipeline
 {
@@ -21,6 +22,14 @@ namespace Landscape.FoliagePipeline
         public byte[] density;
     }
 
+    internal unsafe struct TreeAssetView
+    {
+        public int cellCount;
+        public int instanceCount;
+        public int* cellCounts;
+        public InstanceTransform* transforms;
+    }
+
     public static class FoliageAssetCodec
     {
         public const int PageAxis = 4;
@@ -28,7 +37,9 @@ namespace Landscape.FoliagePipeline
         private const int GrassKind = 0x53524746; // FGRS
         private const int GrassLayout = (PageAxis << 16) | BaseDivisor;
         private const int TreeKind = 0x45525446; // FTRE
-        private const int TreeLayout = 36;
+        private const int TreeRecordSize = 36;
+        private const int TreeHeaderSize = 5 * sizeof(int);
+        private const int TreeLayout = (sizeof(int) << 16) | TreeRecordSize;
         private const int MaxPayload = 64 * 1024 * 1024;
 
         public static string TerrainPath(string assetKey)
@@ -137,15 +148,21 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        public static byte[] EncodeTree(in int treeIndex, List<InstanceTransform> transforms)
+        // Records are stored in runtime order: cells first to last, Morton order inside each cell.
+        public static byte[] EncodeTree(in int treeIndex, List<InstanceTransform> transforms, int[] cellCounts)
         {
             if (transforms == null) { throw new ArgumentNullException(nameof(transforms)); }
-            using (MemoryStream payload = new MemoryStream())
+            if (cellCounts == null) { throw new ArgumentNullException(nameof(cellCounts)); }
+            using (MemoryStream output = new MemoryStream(TreeHeaderSize + (cellCounts.Length * sizeof(int)) + (transforms.Count * TreeRecordSize)))
             {
-                using (BinaryWriter writer = new BinaryWriter(payload, System.Text.Encoding.UTF8, true))
+                using (BinaryWriter writer = new BinaryWriter(output, System.Text.Encoding.UTF8, true))
                 {
+                    writer.Write(TreeKind);
+                    writer.Write(TreeLayout);
                     writer.Write(treeIndex);
+                    writer.Write(cellCounts.Length);
                     writer.Write(transforms.Count);
+                    for (int i = 0; i < cellCounts.Length; ++i) { writer.Write(cellCounts[i]); }
                     for (int i = 0; i < transforms.Count; ++i)
                     {
                         InstanceTransform value = transforms[i];
@@ -154,28 +171,36 @@ namespace Landscape.FoliagePipeline
                         writer.Write(value.scale.x); writer.Write(value.scale.y); writer.Write(value.scale.z);
                     }
                 }
-                return Pack(TreeKind, TreeLayout, payload.ToArray());
+                return output.ToArray();
             }
         }
 
-        public static List<InstanceTransform> DecodeTree(byte[] bytes, in int expectedTreeIndex)
+        internal static unsafe TreeAssetView OpenTree(NativeArray<byte> bytes, in int expectedTreeIndex)
         {
-            using (BinaryReader reader = OpenPayload(bytes, TreeKind, TreeLayout))
+            int* header = (int*)bytes.GetUnsafeReadOnlyPtr();
+            if (bytes.Length < TreeHeaderSize || header[0] != TreeKind || header[1] != TreeLayout)
             {
-                if (reader.ReadInt32() != expectedTreeIndex) { throw new InvalidDataException("Tree asset species does not match the Terrain."); }
-                int count = reader.ReadInt32();
-                if (count < 0 || count > MaxPayload / 36) { throw new InvalidDataException("Invalid tree candidate count."); }
-                List<InstanceTransform> transforms = new List<InstanceTransform>(count);
-                for (int i = 0; i < count; ++i)
-                {
-                    float3 position = new float3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
-                    float3 rotation = new float3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
-                    float3 scale = new float3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
-                    transforms.Add(new InstanceTransform(position, rotation, scale));
-                }
-                if (reader.BaseStream.Position != reader.BaseStream.Length) { throw new InvalidDataException("Tree asset has trailing data."); }
-                return transforms;
+                throw new InvalidDataException("Foliage asset does not match this package; rebake this Terrain.");
             }
+            if (header[2] != expectedTreeIndex) { throw new InvalidDataException("Tree asset species does not match the Terrain."); }
+            TreeAssetView view;
+            view.cellCount = header[3];
+            view.instanceCount = header[4];
+            view.cellCounts = header + 5;
+            if (view.cellCount < 0 || view.instanceCount < 0 ||
+                bytes.Length != TreeHeaderSize + ((long)view.cellCount * sizeof(int)) + ((long)view.instanceCount * TreeRecordSize))
+            {
+                throw new InvalidDataException("Tree asset length does not match its candidates.");
+            }
+            view.transforms = (InstanceTransform*)(view.cellCounts + view.cellCount);
+            long total = 0;
+            for (int i = 0; i < view.cellCount; ++i)
+            {
+                if (view.cellCounts[i] <= 0) { throw new InvalidDataException("Tree asset has an empty cell."); }
+                total += view.cellCounts[i];
+            }
+            if (total != view.instanceCount) { throw new InvalidDataException("Tree asset cells do not match its candidates."); }
+            return view;
         }
 
         private static byte[] Pack(in int kind, in int layout, byte[] payload)

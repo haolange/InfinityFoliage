@@ -2,50 +2,81 @@
 #pragma kernel BuildHzbMip
 #pragma kernel PrepareView
 #pragma kernel CullCells
+#pragma kernel CullChunks
 #pragma kernel CullInstances
-#pragma kernel ReduceChanges
 #pragma kernel AdvanceFade
-#pragma kernel CommitLod
-#pragma kernel EmitMasks
+#pragma kernel EmitCounts
 #pragma kernel ScanBlocks
 #pragma kernel AddOffsets
 #pragma kernel Compact
-#pragma kernel CopyArgsCount
+#pragma kernel WriteArgs
 #pragma target 5.0
 
-struct GpuAabb
+struct Aabb
 {
     float3 center;
-    float pad0;
     float3 extents;
-    float pad1;
 };
 
-StructuredBuffer<GpuAabb> _Bounds;
-StructuredBuffer<GpuAabb> _CellBounds;
-StructuredBuffer<int> _InstanceCell;
+struct TreeElement
+{
+    float4 rowX;
+    float4 rowY;
+    float4 rowZ;
+};
+
+struct TreeChunk
+{
+    Aabb box;
+    uint first;
+    uint speciesCount;
+};
+
+struct TreeSpecies
+{
+    Aabb bound;
+    uint lodCount;
+    uint ditherMask;
+    uint firstChunk;
+    uint chunkCount;
+    uint firstCount;
+    uint firstSegment;
+};
+
+struct TreeFade
+{
+    float4 hold;
+    float4 now;
+    float alpha;
+    uint fading;
+    uint commit;
+    uint pad;
+};
+
+StructuredBuffer<TreeElement> _Elements;
+StructuredBuffer<TreeChunk> _Chunks;
+StructuredBuffer<TreeSpecies> _Species;
+StructuredBuffer<Aabb> _Cells;
+StructuredBuffer<uint> _InstanceCell;
 StructuredBuffer<float> _LodSizes;
-StructuredBuffer<uint> _LodDither;
 StructuredBuffer<float> _Heights;
 StructuredBuffer<float4> _Planes;
-RWStructuredBuffer<uint> _CellVisible;
-RWStructuredBuffer<int4> _LodState;
-RWStructuredBuffer<float> _InstanceWeights;
-RWStructuredBuffer<float4> _FadeState;
+RWStructuredBuffer<uint> _CellFlags;
+RWStructuredBuffer<uint> _ChunkViews;
+RWStructuredBuffer<uint> _ActiveChunks;
+RWStructuredBuffer<uint> _LodState;
+RWStructuredBuffer<TreeFade> _Fade;
 RWStructuredBuffer<uint> _Changes;
-RWStructuredBuffer<uint2> _Masks;
 RWStructuredBuffer<uint> _Counts;
 StructuredBuffer<uint> _ScanInput;
 RWStructuredBuffer<uint> _ScanOffsets;
 RWStructuredBuffer<uint> _ScanSums;
 StructuredBuffer<uint> _ParentOffsets;
 StructuredBuffer<uint> _Offsets;
-RWStructuredBuffer<uint> _Indices0;
-RWStructuredBuffer<uint> _Indices1;
-RWStructuredBuffer<uint> _Indices2;
-RWStructuredBuffer<float> _Weights1;
-RWStructuredBuffer<float> _Weights2;
-RWStructuredBuffer<uint> _ArgsDst;
+StructuredBuffer<uint2> _Draws;
+RWStructuredBuffer<uint> _Arena;
+RWBuffer<uint> _DispatchArgs;
+RWBuffer<uint> _DrawArgs;
 RWStructuredBuffer<float> _Hzb;
 Texture2D _CameraDepthTexture;
 
@@ -55,18 +86,20 @@ float4x4 _ViewProj;
 float3 _ViewOrigin;
 float _MaxDistance;
 float _NearClip;
-float _ProjectionY;
-float _Orthographic;
+float _LodProjection;
 float _FadeWidth;
 float _Hysteresis;
-float _Duration;
-float _DeltaTime;
+float _FadeStep;
 float3 _TerrainPos;
 float3 _TerrainSize;
-int _InstanceCount;
-int _ChunkCount;
+float4 _ShadowPlaneCounts;
+int _SpeciesCount;
 int _CellCount;
-int _LodCount;
+int _ChunkCount;
+int _ViewCount;
+int _CountsPerView;
+int _DrawsPerView;
+int _PlaneCount;
 int _HeightRes;
 int _EnableTerrain;
 int _EnableHzb;
@@ -75,46 +108,74 @@ int _HzbHeight;
 int _Mode;
 int _AllowFade;
 int _Reset;
+int _ActivateAll;
 int _Advance;
-float4 _ShadowPlaneCounts;
-int _VisibilityBit;
-int _Lod;
-int _BucketCount;
-int _SubmeshCount;
-int _PlaneCount;
 int _ScanLength;
-int _WriteWeight;
 
-float ScreenRadius(GpuAabb box, float4 origin, float ortho)
+static const int MaxLod = 8;
+static const uint ChunkIndexMask = 0xffffffu;
+static const uint EntrySideBit = 0x800000u;
+
+int LodField(uint state, uint shift)
 {
-    float radius = max(max(abs(box.extents.x), abs(box.extents.y)), abs(box.extents.z));
-    float scale = 0.5 * origin.w * radius;
-    float3 delta = box.center - origin.xyz;
-    return scale * scale / (ortho > 0.5 ? 1.0 : max(1.0, dot(delta, delta)));
+    uint value = (state >> shift) & 15u;
+    return value == 15u ? -1 : (int)value;
 }
 
-int RawLod(float screen)
+uint PackLodState(int hold, int now, int stable, uint views, uint weight)
 {
-    for (int lod = _LodCount - 1; lod >= 1; --lod)
+    return ((uint)hold & 15u) | (((uint)now & 15u) << 4) | (((uint)stable & 15u) << 8) | (views << 12) | (weight << 24);
+}
+
+uint QuantizeWeight(float weight)
+{
+    return clamp((uint)(weight * 255.0 + 0.5), 1u, 255u);
+}
+
+Aabb WorldBound(Aabb bound, TreeElement element)
+{
+    float4 center = float4(bound.center, 1.0);
+    Aabb box;
+    box.center = float3(dot(element.rowX, center), dot(element.rowY, center), dot(element.rowZ, center));
+    box.extents = float3(dot(abs(element.rowX.xyz), bound.extents), dot(abs(element.rowY.xyz), bound.extents), dot(abs(element.rowZ.xyz), bound.extents));
+    return box;
+}
+
+// view.w is negative for orthographic projections, which do not scale with distance.
+float ScreenRadius(Aabb box, float4 view)
+{
+    float radius = max(box.extents.x, max(box.extents.y, box.extents.z));
+    float scale = 0.5 * view.w * radius;
+    float3 delta = box.center - view.xyz;
+    return scale * scale / (view.w < 0.0 ? 1.0 : max(1.0, dot(delta, delta)));
+}
+
+float LodEdge(uint species, int lod)
+{
+    return _LodSizes[species * (uint)MaxLod + (uint)lod] * 0.5;
+}
+
+int RawLod(float screen, uint species, int lodCount)
+{
+    for (int lod = lodCount - 1; lod >= 1; --lod)
     {
-        float edge = _LodSizes[lod] * 0.5;
+        float edge = LodEdge(species, lod);
         if (edge * edge >= screen) { return lod; }
     }
     return 0;
 }
 
-int HysteresisLod(float screen, int previous)
+int HysteresisLod(float screen, uint species, int lodCount, int previous)
 {
-    int raw = RawLod(screen);
+    int raw = RawLod(screen, species, lodCount);
     int result = raw;
-    float ratio = clamp(_Hysteresis, 0.0, 0.49);
-    if (previous >= 0 && previous < _LodCount)
+    if (previous >= 0)
     {
         if (raw > previous)
         {
             for (int lod = previous + 1; lod <= raw; ++lod)
             {
-                float edge = _LodSizes[lod] * 0.5 * (1.0 - ratio);
+                float edge = LodEdge(species, lod) * (1.0 - _Hysteresis);
                 if (screen > edge * edge)
                 {
                     result = lod - 1;
@@ -126,7 +187,7 @@ int HysteresisLod(float screen, int previous)
         {
             for (int lod = previous; lod > raw; --lod)
             {
-                float edge = _LodSizes[lod] * 0.5 * (1.0 + ratio);
+                float edge = LodEdge(species, lod) * (1.0 + _Hysteresis);
                 if (screen < edge * edge)
                 {
                     result = lod;
@@ -155,7 +216,7 @@ float SampleHeight(float2 world)
     return height;
 }
 
-uint TerrainOccluded(GpuAabb box)
+uint TerrainOccluded(Aabb box)
 {
     uint occluded = 0u;
     if (_EnableTerrain != 0 && _HeightRes >= 2)
@@ -202,22 +263,39 @@ float LinearEye(float raw)
     return 1.0 / (_ZBufferParams.z * raw + _ZBufferParams.w);
 }
 
-uint FrustumDistance(GpuAabb box, float distanceScale, float3 distancePivot)
+bool InsidePlanes(Aabb box, uint first, uint count)
 {
     [loop]
-    for (int i = 0; i < _PlaneCount; ++i)
+    for (uint i = first; i < first + count; ++i)
     {
         float4 plane = _Planes[i];
-        float distance = dot(plane.xyz, box.center) + plane.w;
-        float radius = dot(abs(plane.xyz), box.extents);
-        if (distance + radius < 0.0) { return 0u; }
+        if (dot(plane.xyz, box.center) + plane.w + dot(abs(plane.xyz), box.extents) < 0.0) { return false; }
     }
-    float3 delta = distancePivot - _ViewOrigin;
-    float limit = _MaxDistance * distanceScale;
-    return dot(delta, delta) <= limit * limit ? 1u : 0u;
+    return true;
 }
 
-uint HzbOccluded(GpuAabb box)
+bool WithinDistance(float3 pivot, float limit)
+{
+    float3 delta = pivot - _ViewOrigin;
+    return dot(delta, delta) <= limit * limit;
+}
+
+// Bit 0 is the camera; bit 1 + n is shadow cascade n.
+uint CasterViews(Aabb box, uint candidates)
+{
+    uint views = 0u;
+    for (uint cascade = 0u; cascade < 4u; ++cascade)
+    {
+        uint planeCount = (uint)_ShadowPlaneCounts[cascade];
+        if (planeCount > 0u && (candidates & (2u << cascade)) != 0u && InsidePlanes(box, 16u + cascade * 16u, planeCount))
+        {
+            views |= 2u << cascade;
+        }
+    }
+    return views;
+}
+
+uint HzbOccluded(Aabb box)
 {
     uint occluded = 0u;
     if (_EnableHzb != 0 && _HzbWidth > 0 && _HzbHeight > 0)
@@ -333,236 +411,250 @@ void BuildHzbMip(uint3 id : SV_DispatchThreadID)
     _Hzb[(srcWidth * srcHeight) + id.y * w + id.x] = farthest;
 }
 
-[numthreads(1, 1, 1)]
-void PrepareView()
+[numthreads(64, 1, 1)]
+void PrepareView(uint3 id : SV_DispatchThreadID)
 {
-    float4 state = _FadeState[0];
-    float4 current = float4(_ViewOrigin, _ProjectionY);
-    float4 projection = _FadeState[3];
-    bool reset = _Reset != 0 || projection.z == 0.0;
-    if (reset || _Mode == 1 || _AllowFade == 0)
+    if (id.x == 0u)
     {
-        _FadeState[1] = current;
-        _FadeState[2] = current;
-        projection.xy = _Orthographic.xx;
-        state.xy = float2(1.0, 0.0);
+        _DispatchArgs[0] = 0u;
+        _DispatchArgs[1] = 1u;
+        _DispatchArgs[2] = 1u;
     }
-    else if (_Advance != 0 && state.y == 0.0)
+    if (id.x >= (uint)_SpeciesCount) { return; }
+    TreeFade fade = _Fade[id.x];
+    float4 current = float4(_ViewOrigin, _LodProjection);
+    if (_Reset != 0 || _Mode == 1 || _AllowFade == 0)
     {
-        _FadeState[1] = _FadeState[2];
-        projection.x = projection.y;
-        _FadeState[2] = current;
-        projection.y = _Orthographic;
+        fade.hold = current;
+        fade.now = current;
+        fade.alpha = 1.0;
+        fade.fading = 0u;
     }
-    projection.z = 1.0;
-    state.z = 0.0;
-    state.w = reset ? 1.0 : 0.0;
-    _FadeState[0] = state;
-    _FadeState[3] = projection;
+    else if (_Advance != 0 && fade.fading == 0u)
+    {
+        fade.hold = fade.now;
+        fade.now = current;
+    }
+    fade.commit = 0u;
+    fade.pad = 0u;
+    _Fade[id.x] = fade;
+    _Changes[id.x] = 0u;
 }
 
 [numthreads(64, 1, 1)]
 void CullCells(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)_CellCount) { return; }
-    GpuAabb box = _CellBounds[id.x];
-    uint flags = FrustumDistance(box, 1.5, box.center + float3(0.0, box.extents.y, 0.0)) != 0u ? 1u : 0u;
+    Aabb box = _Cells[id.x];
+    uint flags = 0u;
+    if (InsidePlanes(box, 0u, (uint)_PlaneCount) && WithinDistance(box.center + float3(0.0, box.extents.y, 0.0), _MaxDistance * 1.5)) { flags = 1u; }
     if (flags != 0u && TerrainOccluded(box) == 0u) { flags |= 2u; }
     if (flags == 3u && HzbOccluded(box) == 0u) { flags |= 4u; }
-    _CellVisible[id.x] = flags;
+    _CellFlags[id.x] = flags;
 }
 
-groupshared uint gsChanges[64];
+// A chunk that just lost its last view is dispatched once more so its counts and LOD state clear.
+[numthreads(64, 1, 1)]
+void CullChunks(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_ChunkCount) { return; }
+    TreeChunk chunk = _Chunks[id.x];
+    uint views = CasterViews(chunk.box, 0x1eu);
+    float3 nearest = clamp(_ViewOrigin, chunk.box.center - chunk.box.extents, chunk.box.center + chunk.box.extents);
+    if (InsidePlanes(chunk.box, 0u, (uint)_PlaneCount) && WithinDistance(nearest, _MaxDistance))
+    {
+        uint lastCell = _InstanceCell[chunk.first + (chunk.speciesCount >> 16) - 1u];
+        [loop]
+        for (uint cell = _InstanceCell[chunk.first]; cell <= lastCell; ++cell)
+        {
+            if (_CellFlags[cell] == 7u)
+            {
+                views |= 1u;
+                break;
+            }
+        }
+    }
+    uint previous = _ChunkViews[id.x];
+    _ChunkViews[id.x] = views;
+    if (views != 0u || previous != 0u || _ActivateAll != 0)
+    {
+        uint slot;
+        InterlockedAdd(_DispatchArgs[0], 1u, slot);
+        _ActiveChunks[slot] = id.x | (views << 24);
+    }
+}
 
 [numthreads(64, 1, 1)]
-void CullInstances(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+void CullInstances(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    uint candidate = groupId.x * 64u + threadIndex;
-    uint changed = 0u;
-    if (candidate < (uint)_InstanceCount)
+    uint activeChunk = _ActiveChunks[groupId.x];
+    TreeChunk chunk = _Chunks[activeChunk & ChunkIndexMask];
+    if (lane >= (chunk.speciesCount >> 16)) { return; }
+    uint chunkViews = activeChunk >> 24;
+    uint instance = chunk.first + lane;
+    uint speciesIndex = chunk.speciesCount & 0xffffu;
+    TreeSpecies species = _Species[speciesIndex];
+    int stable = _Reset != 0 ? -1 : LodField(_LodState[instance], 8u);
+    int hold = -1;
+    int now = -1;
+    uint weight = 0u;
+    uint views = 0u;
+    Aabb box = WorldBound(species.bound, _Elements[instance]);
+    if (chunkViews != 0u)
     {
-        int4 lodState = _LodState[candidate];
-        float4 fadeState = _FadeState[0];
-        if (fadeState.w != 0.0) { lodState.z = -1; }
-        GpuAabb box = _Bounds[candidate];
-        uint colorVisible = 0u;
-        if (_CellVisible[_InstanceCell[candidate]] == 7u)
+        views = CasterViews(box, chunkViews);
+        if ((chunkViews & 1u) != 0u && _CellFlags[_InstanceCell[instance]] == 7u && InsidePlanes(box, 0u, (uint)_PlaneCount) &&
+            WithinDistance(box.center, _MaxDistance) && HzbOccluded(box) == 0u)
         {
-            colorVisible = FrustumDistance(box, 1.0, box.center);
-            if (colorVisible != 0u) { colorVisible &= HzbOccluded(box) == 0u ? 1u : 0u; }
+            views |= 1u;
         }
-        lodState.x = -1;
-        lodState.y = -1;
-        uint flags = colorVisible;
-        GpuAabb cellBox = _CellBounds[_InstanceCell[candidate]];
-        for (int cascade = 0; cascade < 4; ++cascade)
-        {
-            int count = (int)_ShadowPlaneCounts[cascade];
-            bool caster = count > 0;
-            for (int p = 0; p < count; ++p)
-            {
-                float4 plane = _Planes[16 + cascade * 16 + p];
-                caster = caster && dot(plane.xyz, cellBox.center) + plane.w + dot(abs(plane.xyz), cellBox.extents) >= 0.0;
-                caster = caster && dot(plane.xyz, box.center) + plane.w + dot(abs(plane.xyz), box.extents) >= 0.0;
-            }
-            if (caster) { flags |= 2u << cascade; }
-        }
-        lodState.w = (int)flags;
-        float weight = 1.0;
-        if (flags != 0u)
-        {
-            float4 projection = _FadeState[3];
-            float screen = ScreenRadius(box, _FadeState[2], projection.y);
-            if (_Mode == 1)
-            {
-                int lod = RawLod(screen);
-                lodState.x = lod;
-                lodState.y = lod;
-                if (_AllowFade != 0 && fadeState.w == 0.0 && lod + 1 < _LodCount && _LodDither[lod] != 0u && _LodDither[lod + 1] != 0u)
-                {
-                    float farEdge = _LodSizes[lod + 1] * 0.5;
-                    farEdge *= farEdge;
-                    float nearEdge = lod == 0 ? 1.0 : _LodSizes[lod] * _LodSizes[lod] * 0.25;
-                    float band = farEdge + clamp(_FadeWidth, 0.0001, 0.9999) * (nearEdge - farEdge);
-                    if (nearEdge > farEdge && screen < band)
-                    {
-                        float invFar = rsqrt(max(farEdge, 1e-12));
-                        float invBand = rsqrt(max(band, 1e-12));
-                        float denominator = invFar - invBand;
-                        weight = denominator != 0.0 ? saturate((invFar - rsqrt(max(screen, 1e-12))) / denominator) : 0.0;
-                        if (weight <= 0.02)
-                        {
-                            lodState.x = lod + 1;
-                            lodState.y = lod + 1;
-                            weight = 1.0;
-                        }
-                        else if (weight < 0.98)
-                        {
-                            lodState.y = lod + 1;
-                        }
-                        else { weight = 1.0; }
-                    }
-                }
-                lodState.z = lodState.y;
-            }
-            else
-            {
-                lodState.x = HysteresisLod(ScreenRadius(box, _FadeState[1], projection.x), lodState.z);
-                lodState.y = HysteresisLod(screen, lodState.z);
-                if (_AllowFade != 0 && fadeState.w == 0.0 && lodState.z >= 0)
-                {
-                    lodState.x = lodState.z;
-                    lodState.y = clamp(lodState.y, lodState.z - 1, lodState.z + 1);
-                }
-                int delta = abs(lodState.x - lodState.y);
-                changed = delta == 1 && _LodDither[lodState.x] != 0u && _LodDither[lodState.y] != 0u ? 1u : 0u;
-            }
-        }
-        _LodState[candidate] = lodState;
-        _InstanceWeights[candidate] = weight;
     }
-    gsChanges[threadIndex] = changed;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    if (views != 0u)
     {
-        if (threadIndex < stride) { gsChanges[threadIndex] |= gsChanges[threadIndex + stride]; }
-        GroupMemoryBarrierWithGroupSync();
+        int lodCount = (int)species.lodCount;
+        TreeFade fade = _Fade[speciesIndex];
+        float screen = ScreenRadius(box, fade.now);
+        if (_Mode == 1)
+        {
+            hold = RawLod(screen, speciesIndex, lodCount);
+            now = hold;
+            if (_AllowFade != 0 && hold + 1 < lodCount && ((species.ditherMask >> (uint)hold) & 3u) == 3u)
+            {
+                float farEdge = LodEdge(speciesIndex, hold + 1);
+                float nearEdge = hold == 0 ? 1.0 : LodEdge(speciesIndex, hold);
+                farEdge *= farEdge;
+                nearEdge *= nearEdge;
+                float band = farEdge + _FadeWidth * (nearEdge - farEdge);
+                if (nearEdge > farEdge && screen < band)
+                {
+                    float invFar = rsqrt(max(farEdge, 1e-8));
+                    float denominator = invFar - rsqrt(max(band, 1e-8));
+                    float x = denominator != 0.0 ? saturate((invFar - rsqrt(max(screen, 1e-8))) / denominator) : 0.0;
+                    if (x <= 0.02) { hold += 1; }
+                    if (x < 0.98) { now += 1; }
+                    weight = QuantizeWeight(x);
+                }
+            }
+            stable = now;
+        }
+        else
+        {
+            hold = HysteresisLod(ScreenRadius(box, fade.hold), speciesIndex, lodCount, stable);
+            now = HysteresisLod(screen, speciesIndex, lodCount, stable);
+            if (_AllowFade != 0 && species.ditherMask != 0u && stable >= 0)
+            {
+                hold = stable;
+                now = clamp(now, stable - 1, stable + 1);
+            }
+            if (abs(hold - now) == 1 && ((species.ditherMask >> (uint)hold) & (species.ditherMask >> (uint)now) & 1u) != 0u)
+            {
+                InterlockedOr(_Changes[speciesIndex], 1u);
+            }
+        }
     }
-    if (threadIndex == 0u) { _Changes[groupId.x] = gsChanges[0]; }
+    _LodState[instance] = PackLodState(hold, now, stable, views, weight);
 }
 
-groupshared uint gsReduction[128];
-
-[numthreads(128, 1, 1)]
-void ReduceChanges(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+[numthreads(64, 1, 1)]
+void AdvanceFade(uint3 id : SV_DispatchThreadID)
 {
-    uint index = groupId.x * 128u + threadIndex;
-    uint inputIndex = min(index, max((uint)_ScanLength, 1u) - 1u);
-    gsReduction[threadIndex] = index < (uint)_ScanLength ? _ScanInput[inputIndex] : 0u;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 64u; stride > 0u; stride >>= 1u)
-    {
-        if (threadIndex < stride) { gsReduction[threadIndex] |= gsReduction[threadIndex + stride]; }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (threadIndex == 0u) { _ScanSums[groupId.x] = gsReduction[0]; }
-}
-
-[numthreads(1, 1, 1)]
-void AdvanceFade()
-{
-    float4 state = _FadeState[0];
-    bool commit = state.w != 0.0 || _AllowFade == 0 || _Mode == 1;
+    if (id.x >= (uint)_SpeciesCount) { return; }
+    TreeFade fade = _Fade[id.x];
+    bool commit = _Reset != 0 || _AllowFade == 0 || _Mode == 1;
     if (!commit && _Advance != 0)
     {
-        if (state.y != 0.0)
+        if (fade.fading != 0u)
         {
-            state.x = min(1.0, state.x + _DeltaTime / max(_Duration, 0.0001));
-            commit = state.x >= 1.0;
+            fade.alpha = min(1.0, fade.alpha + _FadeStep);
+            commit = fade.alpha >= 1.0;
         }
-        else if (_ScanInput[0] != 0u)
+        else if (_Changes[id.x] != 0u)
         {
-            state.x = 0.0;
-            state.y = 1.0;
+            fade.alpha = 0.0;
+            fade.fading = 1u;
         }
         else { commit = true; }
     }
     if (commit)
     {
-        state.xy = float2(1.0, 0.0);
-        _FadeState[1] = _FadeState[2];
-        float4 projection = _FadeState[3];
-        projection.x = projection.y;
-        _FadeState[3] = projection;
+        fade.hold = fade.now;
+        fade.alpha = 1.0;
+        fade.fading = 0u;
     }
-    state.z = commit ? 1.0 : 0.0;
-    _FadeState[0] = state;
+    fade.commit = commit ? 1u : 0u;
+    _Fade[id.x] = fade;
+}
+
+// Lanes 0-31 hold {lod, bucket} masks and lanes 32-41 hold view masks, two words each.
+groupshared uint gsMasks[42];
+
+bool FadePair(int hold, int now, TreeSpecies species, TreeFade fade)
+{
+    return hold >= 0 && now >= 0 && abs(hold - now) == 1 && _AllowFade != 0 && (_Mode == 1 || fade.fading != 0u) &&
+        ((species.ditherMask >> (uint)max(hold, 0)) & (species.ditherMask >> (uint)max(now, 0)) & 1u) != 0u;
+}
+
+void MarkLane(uint slot, uint lane)
+{
+    InterlockedOr(gsMasks[slot * 2u + (lane >> 5)], 1u << (lane & 31u));
+}
+
+void GatherLane(uint lane, uint state, TreeSpecies species, TreeFade fade)
+{
+    int hold = LodField(state, 0u);
+    int now = LodField(state, 4u);
+    if (now >= 0)
+    {
+        if (FadePair(hold, now, species, fade))
+        {
+            MarkLane((uint)hold * 2u + 1u, lane);
+            MarkLane((uint)now * 2u + 1u, lane);
+        }
+        else { MarkLane((uint)now * 2u, lane); }
+        [loop]
+        for (uint view = 0u; view < (uint)_ViewCount; ++view)
+        {
+            if ((state & (0x1000u << view)) != 0u) { MarkLane(16u + view, lane); }
+        }
+    }
+}
+
+uint2 SegmentMask(uint segment, uint view)
+{
+    return uint2(gsMasks[segment * 2u] & gsMasks[32u + view * 2u], gsMasks[segment * 2u + 1u] & gsMasks[33u + view * 2u]);
 }
 
 [numthreads(64, 1, 1)]
-void CommitLod(uint3 id : SV_DispatchThreadID)
+void EmitCounts(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    if (id.x >= (uint)_InstanceCount || _Mode == 1 || _FadeState[0].z == 0.0) { return; }
-    int4 state = _LodState[id.x];
-    if (state.y >= 0) { state.z = state.y; }
-    state.x = state.y;
-    _LodState[id.x] = state;
-}
-
-groupshared uint gsMaskLo[3];
-groupshared uint gsMaskHi[3];
-
-[numthreads(64, 1, 1)]
-void EmitMasks(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
-{
-    if (threadIndex < 3u) { gsMaskLo[threadIndex] = 0u; gsMaskHi[threadIndex] = 0u; }
+    if (lane < 42u) { gsMasks[lane] = 0u; }
     GroupMemoryBarrierWithGroupSync();
-    uint candidate = groupId.x * 64u + threadIndex;
-    if (candidate < (uint)_InstanceCount)
+    uint chunkIndex = _ActiveChunks[groupId.x] & ChunkIndexMask;
+    TreeChunk chunk = _Chunks[chunkIndex];
+    uint speciesIndex = chunk.speciesCount & 0xffffu;
+    TreeSpecies species = _Species[speciesIndex];
+    if (lane < (chunk.speciesCount >> 16))
     {
-        int4 state = _LodState[candidate];
-        bool pair = (state.w & _VisibilityBit) != 0 && state.x >= 0 && state.y >= 0 && abs(state.x - state.y) == 1;
-        if (pair) { pair = _AllowFade != 0 && _LodDither[state.x] != 0u && _LodDither[state.y] != 0u; }
-        pair = pair && (_Mode == 1 || _FadeState[0].y != 0.0);
-        int bucket = -1;
-        if ((state.w & _VisibilityBit) != 0 && state.y >= 0)
+        uint state = _LodState[chunk.first + lane];
+        TreeFade fade = _Fade[speciesIndex];
+        if (_Mode == 0 && fade.commit != 0u)
         {
-            if (!pair) { bucket = state.y == _Lod ? 0 : -1; }
-            else if (state.x == _Lod) { bucket = 1; }
-            else if (state.y == _Lod) { bucket = 2; }
+            int now = LodField(state, 4u);
+            state = PackLodState(now, now, now >= 0 ? now : LodField(state, 8u), (state >> 12) & 31u, state >> 24);
+            _LodState[chunk.first + lane] = state;
         }
-        if (bucket >= 0 && bucket < _BucketCount)
-        {
-            if (threadIndex < 32u) { InterlockedOr(gsMaskLo[bucket], 1u << threadIndex); }
-            else { InterlockedOr(gsMaskHi[bucket], 1u << (threadIndex - 32u)); }
-        }
+        GatherLane(lane, state, species, fade);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (threadIndex < (uint)_BucketCount)
+    uint segmentCount = species.lodCount * 2u;
+    uint localChunk = species.firstCount + chunkIndex - species.firstChunk;
+    [loop]
+    for (uint slot = lane; slot < segmentCount * (uint)_ViewCount; slot += 64u)
     {
-        uint slot = threadIndex * (uint)_ChunkCount + groupId.x;
-        _Masks[slot] = uint2(gsMaskLo[threadIndex], gsMaskHi[threadIndex]);
-        _Counts[slot] = countbits(gsMaskLo[threadIndex]) + countbits(gsMaskHi[threadIndex]);
+        uint view = slot / segmentCount;
+        uint segment = slot - view * segmentCount;
+        uint2 mask = SegmentMask(segment, view);
+        _Counts[view * (uint)_CountsPerView + segment * species.chunkCount + localChunk] = countbits(mask.x) + countbits(mask.y);
     }
 }
 
@@ -572,7 +664,7 @@ groupshared uint gsScan[128];
 void ScanBlocks(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
 {
     uint index = groupId.x * 128u + threadIndex;
-    uint inputIndex = min(index, max((uint)_ScanLength, 1u) - 1u);
+    uint inputIndex = min(index, (uint)_ScanLength - 1u);
     uint value = index < (uint)_ScanLength ? _ScanInput[inputIndex] : 0u;
     gsScan[threadIndex] = value;
     GroupMemoryBarrierWithGroupSync();
@@ -595,40 +687,62 @@ void AddOffsets(uint3 id : SV_DispatchThreadID)
     _ScanOffsets[id.x] += _ParentOffsets[id.x / 128u];
 }
 
-[numthreads(64, 1, 1)]
-void Compact(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+void WriteEntry(uint segment, uint view, uint lane, uint count, uint entry)
 {
-    uint2 mask = _Masks[groupId.x];
-    uint word = threadIndex < 32u ? mask.x : mask.y;
-    uint bit = threadIndex & 31u;
-    if (((word >> bit) & 1u) == 0u) { return; }
-    uint lowerBits = (0xffffffffu >> (31u - bit)) >> 1u;
-    uint rank = countbits(word & lowerBits);
-    if (threadIndex >= 32u) { rank += countbits(mask.x); }
-    uint bucket = groupId.x / (uint)_ChunkCount;
-    uint chunk = groupId.x - bucket * (uint)_ChunkCount;
-    uint slot = _Offsets[groupId.x] - _Offsets[bucket * (uint)_ChunkCount] + rank;
-    uint candidate = chunk * 64u + threadIndex;
-    if (slot >= (uint)_InstanceCount || candidate >= (uint)_InstanceCount) { return; }
-    if (bucket == 0u) { _Indices0[slot] = candidate; }
-    else if (bucket == 1u)
+    uint2 mask = SegmentMask(segment, view);
+    uint below = (1u << (lane & 31u)) - 1u;
+    uint rank = lane < 32u ? countbits(mask.x & below) : countbits(mask.x) + countbits(mask.y & below);
+    _Arena[_Offsets[count] + rank] = entry;
+}
+
+[numthreads(64, 1, 1)]
+void Compact(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (lane < 42u) { gsMasks[lane] = 0u; }
+    GroupMemoryBarrierWithGroupSync();
+    uint chunkIndex = _ActiveChunks[groupId.x] & ChunkIndexMask;
+    TreeChunk chunk = _Chunks[chunkIndex];
+    uint speciesIndex = chunk.speciesCount & 0xffffu;
+    TreeSpecies species = _Species[speciesIndex];
+    TreeFade fade = _Fade[speciesIndex];
+    uint instance = chunk.first + lane;
+    uint state = 0xfffu;
+    if (lane < (chunk.speciesCount >> 16))
     {
-        _Indices1[slot] = candidate;
-        if (_WriteWeight != 0) { _Weights1[slot] = _InstanceWeights[candidate]; }
+        state = _LodState[instance];
+        GatherLane(lane, state, species, fade);
     }
-    else
+    GroupMemoryBarrierWithGroupSync();
+    int hold = LodField(state, 0u);
+    int now = LodField(state, 4u);
+    if (now < 0) { return; }
+    bool pair = FadePair(hold, now, species, fade);
+    uint weight = _Mode == 1 ? state >> 24 : QuantizeWeight(1.0 - fade.alpha);
+    uint localChunk = species.firstCount + chunkIndex - species.firstChunk;
+    [loop]
+    for (uint view = 0u; view < (uint)_ViewCount; ++view)
     {
-        _Indices2[slot] = candidate;
-        if (_WriteWeight != 0) { _Weights2[slot] = _InstanceWeights[candidate]; }
+        if ((state & (0x1000u << view)) == 0u) { continue; }
+        uint base = view * (uint)_CountsPerView + localChunk;
+        if (pair)
+        {
+            uint outSegment = (uint)hold * 2u + 1u;
+            uint inSegment = (uint)now * 2u + 1u;
+            WriteEntry(outSegment, view, lane, base + outSegment * species.chunkCount, instance | (weight << 24));
+            WriteEntry(inSegment, view, lane, base + inSegment * species.chunkCount, instance | EntrySideBit | (weight << 24));
+        }
+        else
+        {
+            WriteEntry((uint)now * 2u, view, lane, base + (uint)now * 2u * species.chunkCount, instance);
+        }
     }
 }
 
 [numthreads(64, 1, 1)]
-void CopyArgsCount(uint3 id : SV_DispatchThreadID)
+void WriteArgs(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)(_BucketCount * _SubmeshCount)) { return; }
-    uint bucket = id.x / (uint)_SubmeshCount;
-    uint first = bucket * (uint)_ChunkCount;
-    uint last = first + (uint)_ChunkCount - 1u;
-    _ArgsDst[id.x * 5u + 1u] = min(_Offsets[last] + _Counts[last] - _Offsets[first], (uint)_InstanceCount);
+    if (id.x >= (uint)(_DrawsPerView * _ViewCount)) { return; }
+    uint view = id.x / (uint)_DrawsPerView;
+    uint2 range = _Draws[id.x - view * (uint)_DrawsPerView] + view * (uint)_CountsPerView;
+    _DrawArgs[id.x * 5u + 1u] = _Offsets[range.y] + _Counts[range.y] - _Offsets[range.x];
 }

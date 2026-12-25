@@ -1,24 +1,13 @@
 using System;
 using System.Runtime.CompilerServices;
-using Unity.Collections;
 using Unity.Mathematics;
 
 namespace Landscape.FoliagePipeline
 {
-    public enum LodBucket : byte
+    public enum LodBucket
     {
-        None = 0,
-        Stable = 1,
-        FadeOut = 2,
-        FadeIn = 3
-    }
-
-    public struct DistanceFade
-    {
-        public int lod;
-        public int fadeOutLod;
-        public int fadeInLod;
-        public float x;
+        Stable = 0,
+        Fade = 1
     }
 
     public struct DrawRun
@@ -30,16 +19,18 @@ namespace Landscape.FoliagePipeline
     public static class FoliageLogic
     {
         public const int VisibilityChunkWidth = 64;
-        public const int LodBucketCount = 3;
+        public const int LodBucketCount = 2;
+        public const int MaxTreeLod = 8;
+        public const int MaxTreeView = 5;
+        public const int MaxTreeChunk = 65535;
+        public const uint TreeViewMask = (1u << MaxTreeView) - 1u;
+        public const uint TreeChunkActive = 0x80u;
+        public const uint TreeEntryIndex = 0x7FFFFFu;
+        public const uint TreeEntrySide = 0x800000u;
         public const byte CellFrustum = 1;
         public const byte CellTerrain = 2;
         public const byte CellVisible = CellFrustum | CellTerrain;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int BucketSlot(in int lod, in LodBucket bucket)
-        {
-            return (lod * LodBucketCount) + (int)bucket - (int)LodBucket.Stable;
-        }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int CellIndex(int x, int y, int numSection)
         {
@@ -130,64 +121,81 @@ namespace Landscape.FoliagePipeline
             return fadeWidth;
         }
 
+        // A zero weight would make both sides of a fade discard, so a pair never stores one.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float DistanceLodFarEdge(in float nextScreenSize)
+        public static uint QuantizeFadeWeight(in float weight)
         {
-            float half = nextScreenSize * 0.5f;
-            return half * half;
+            return math.clamp((uint)((weight * 255f) + 0.5f), 1u, 255u);
+        }
+
+        // hold 0-3, now 4-7, stable 8-11 (15 is none), views 12-16, distance weight 24-31.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static uint PackLodState(in int hold, in int now, in int stable, in uint views, in uint weight)
+        {
+            return ((uint)hold & 15u) | (((uint)now & 15u) << 4) | (((uint)stable & 15u) << 8) | (views << 12) | (weight << 24);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static DistanceFade ClassifyDistanceLodAt(in float screenRadiusSqr, in NativeArray<float> lodScreenSizes, in float fadeWidth, in int ditherEnabled, in int lod)
+        public static int LodHold(in uint state) { return LodField(state, 0); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int LodNow(in uint state) { return LodField(state, 4); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static int LodStable(in uint state) { return LodField(state, 8); }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static uint LodViews(in uint state) { return (state >> 12) & TreeViewMask; }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static int LodField(in uint state, in int shift)
         {
-            DistanceFade result = default;
-            result.lod = -1;
-            result.fadeOutLod = -1;
-            result.fadeInLod = -1;
-            int count = lodScreenSizes.Length;
-            if (lod < 0 || lod >= count) { return result; }
-            if (lod >= count - 1)
-            {
-                result.lod = lod;
-                return result;
-            }
-            result.lod = lod;
-            float far = DistanceLodFarEdge(lodScreenSizes[lod + 1]);
-            float near = lod == 0 ? 1f : DistanceLodFarEdge(lodScreenSizes[lod]);
-            if (ditherEnabled == 0 || near <= far) { return result; }
-
-            float band = far + (ClampFadeWidth(fadeWidth) * (near - far));
-            if (screenRadiusSqr >= band) { return result; }
-            if (screenRadiusSqr < far)
-            {
-                result.lod = lod + 1;
-                return result;
-            }
-
-            float invFar = math.rsqrt(math.max(far, 1e-8f));
-            float invBand = math.rsqrt(math.max(band, 1e-8f));
-            float denom = invFar - invBand;
-            float x = denom != 0f ? (invFar - math.rsqrt(math.max(screenRadiusSqr, 1e-8f))) / denom : 0f;
-            x = math.saturate(x);
-            if (x >= 1f - DistanceFadeSnap) { return result; }
-            if (x <= DistanceFadeSnap)
-            {
-                result.lod = lod + 1;
-                return result;
-            }
-
-            result.lod = -1;
-            result.fadeOutLod = lod;
-            result.fadeInLod = lod + 1;
-            result.x = x;
-            return result;
+            int value = (int)((state >> shift) & 15u);
+            return value == 15 ? -1 : value;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int ComputeLodIndex(float screenRadiusSqr, NativeArray<float> lodScreenSizes)
+        public static uint CommitLodState(in uint state)
         {
-            int last = lodScreenSizes.Length - 1;
-            for (int lodIndex = last; lodIndex >= 1; --lodIndex)
+            int now = LodNow(state);
+            return PackLodState(now, now, now >= 0 ? now : LodStable(state), LodViews(state), state >> 24);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool FadePair(in int hold, in int now, in uint ditherMask)
+        {
+            return hold >= 0 && now >= 0 && math.abs(hold - now) == 1 && ((ditherMask >> hold) & (ditherMask >> now) & 1u) != 0u;
+        }
+
+        // Splits one chunk into {lod, bucket} masks and view masks; a bucket of a view is the AND of the two.
+        public static unsafe void GatherTreeMasks(in TreeChunk chunk, in uint ditherMask, in bool fading, uint* lodState, ulong* lodMasks, ulong* viewMasks)
+        {
+            for (int i = 0; i < MaxTreeLod * LodBucketCount; ++i) { lodMasks[i] = 0; }
+            for (int i = 0; i < MaxTreeView; ++i) { viewMasks[i] = 0; }
+            for (int lane = 0; lane < chunk.count; ++lane)
+            {
+                uint state = lodState[chunk.first + lane];
+                int now = LodNow(state);
+                if (now < 0) { continue; }
+                ulong bit = 1UL << lane;
+                int hold = LodHold(state);
+                if (fading && FadePair(hold, now, ditherMask))
+                {
+                    lodMasks[(hold * LodBucketCount) + (int)LodBucket.Fade] |= bit;
+                    lodMasks[(now * LodBucketCount) + (int)LodBucket.Fade] |= bit;
+                }
+                else { lodMasks[(now * LodBucketCount) + (int)LodBucket.Stable] |= bit; }
+                for (int view = 0; view < MaxTreeView; ++view)
+                {
+                    if ((state & (0x1000u << view)) != 0) { viewMasks[view] |= bit; }
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static unsafe int ComputeLodIndex(in float screenRadiusSqr, float* lodScreenSizes, in int lodCount)
+        {
+            for (int lodIndex = lodCount - 1; lodIndex >= 1; --lodIndex)
             {
                 float threshold = lodScreenSizes[lodIndex] * 0.5f;
                 if ((threshold * threshold) >= screenRadiusSqr) { return lodIndex; }
@@ -196,12 +204,10 @@ namespace Landscape.FoliagePipeline
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int ComputeLodIndexHysteresis(float screenRadiusSqr, NativeArray<float> lodScreenSizes, int previousLod, float ratio)
+        public static unsafe int ComputeLodIndexHysteresis(in float screenRadiusSqr, float* lodScreenSizes, in int lodCount, in int previousLod, in float ratio)
         {
-            int raw = ComputeLodIndex(screenRadiusSqr, lodScreenSizes);
-            if (previousLod < 0 || previousLod >= lodScreenSizes.Length) { return raw; }
-
-            ratio = math.clamp(ratio, 0f, 0.49f);
+            int raw = ComputeLodIndex(screenRadiusSqr, lodScreenSizes, lodCount);
+            if (previousLod < 0) { return raw; }
             if (raw > previousLod)
             {
                 for (int lod = previousLod + 1; lod <= raw; ++lod)
@@ -219,6 +225,27 @@ namespace Landscape.FoliagePipeline
                 }
             }
             return raw;
+        }
+
+        // Returns the outgoing LOD and writes the incoming one; equal values mean no fade.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static unsafe int ComputeDistanceLod(in float screenRadiusSqr, float* lodScreenSizes, in int lodCount, in uint ditherMask, in float fadeWidth, out int now, out uint weight)
+        {
+            int hold = ComputeLodIndex(screenRadiusSqr, lodScreenSizes, lodCount);
+            now = hold;
+            weight = 0;
+            if (hold + 1 >= lodCount || ((ditherMask >> hold) & 3u) != 3u) { return hold; }
+            float far = Geometry.Squared(lodScreenSizes[hold + 1] * 0.5f);
+            float near = hold == 0 ? 1f : Geometry.Squared(lodScreenSizes[hold] * 0.5f);
+            float band = far + (fadeWidth * (near - far));
+            if (near <= far || screenRadiusSqr >= band) { return hold; }
+            float invFar = math.rsqrt(math.max(far, 1e-8f));
+            float denominator = invFar - math.rsqrt(math.max(band, 1e-8f));
+            float x = denominator != 0f ? math.saturate((invFar - math.rsqrt(math.max(screenRadiusSqr, 1e-8f))) / denominator) : 0f;
+            if (x <= DistanceFadeSnap) { ++hold; }
+            if (x < 1f - DistanceFadeSnap) { ++now; }
+            weight = QuantizeFadeWeight(x);
+            return hold;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -264,56 +291,10 @@ namespace Landscape.FoliagePipeline
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void SortIndicesByKey(uint[] keys, int[] indices, int length)
-        {
-            for (int start = (length >> 1) - 1; start >= 0; --start)
-            {
-                SiftKey(keys, indices, start, length);
-            }
-            for (int end = length - 1; end > 0; --end)
-            {
-                int tmp = indices[0];
-                indices[0] = indices[end];
-                indices[end] = tmp;
-                SiftKey(keys, indices, 0, end);
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static void SiftKey(uint[] keys, int[] indices, int root, int length)
-        {
-            while (true)
-            {
-                int left = (root << 1) + 1;
-                if (left >= length) { return; }
-                int max = left;
-                int right = left + 1;
-                if (right < length && keys[indices[right]] > keys[indices[left]])
-                {
-                    max = right;
-                }
-                if (keys[indices[max]] <= keys[indices[root]]) { return; }
-                int tmp = indices[root];
-                indices[root] = indices[max];
-                indices[max] = tmp;
-                root = max;
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int VisibilityChunkCount(int instanceCount)
         {
             if (instanceCount <= 0) { return 0; }
             return (instanceCount + VisibilityChunkWidth - 1) / VisibilityChunkWidth;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int PopCount(ulong value)
-        {
-            value = value - ((value >> 1) & 0x5555555555555555UL);
-            value = (value & 0x3333333333333333UL) + ((value >> 2) & 0x3333333333333333UL);
-            value = (value + (value >> 4)) & 0x0F0F0F0F0F0F0F0FUL;
-            return (int)((value * 0x0101010101010101UL) >> 56);
         }
     }
 }

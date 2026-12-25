@@ -22,9 +22,13 @@ namespace Landscape.FoliagePipeline
             AssertGrassDensityScale();
             AssertResidencyBudget();
             AssertGrassResidencyDemand();
+            AssertTreeAsset();
+            AssertTreeOrder();
             AssertTreeLod();
-            AssertVisibilityIr();
-            AssertShadowJob();
+            AssertDistanceFade();
+            AssertTemporalCatchUp();
+            AssertTreeArena();
+            AssertCellTerrain();
         }
 
         static void AssertGrassLayout()
@@ -109,14 +113,6 @@ namespace Landscape.FoliagePipeline
             for (int i = 0; i < source.Length; ++i)
             {
                 if (source[i] != reconstructed[i]) { Fail("base plus detail pages must reconstruct source density"); }
-            }
-
-            List<InstanceTransform> candidates = new List<InstanceTransform>();
-            candidates.Add(new InstanceTransform(new float3(3, 4, 5), new float3(0, 1, 0), new float3(2, 3, 2)));
-            List<InstanceTransform> restoredTrees = FoliageAssetCodec.DecodeTree(FoliageAssetCodec.EncodeTree(1, candidates), 1);
-            if (restoredTrees.Count != 1 || !restoredTrees[0].position.Equals(candidates[0].position) || !restoredTrees[0].scale.Equals(candidates[0].scale))
-            {
-                Fail("tree candidate asset must round-trip transforms");
             }
         }
 
@@ -279,7 +275,7 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        static void AssertTreeLod()
+        static unsafe void AssertTreeLod()
         {
             float4x4 cameraProjection = Geometry.GetProjectionMatrix(60f, 1920f, 1080f, 0.2f, 1024f);
             if (math.abs(cameraProjection.c1.y - 1.7320508f) > 0.001f ||
@@ -290,37 +286,27 @@ namespace Landscape.FoliagePipeline
 
             float4x4 orthographicProjection = new float4x4(new float4(0.05f, 0f, 0f, 0f),
                 new float4(0f, 0.05f, 0f, 0f), new float4(0f, 0f, 1f, 0f), new float4(0f, 0f, 0f, 1f));
-            float nearRadius = Geometry.ComputeBoundsScreenRadiusSquared(1f, new float3(0f, 0f, 5f), float3.zero, orthographicProjection);
-            float farRadius = Geometry.ComputeBoundsScreenRadiusSquared(1f, new float3(0f, 0f, 50f), float3.zero, orthographicProjection);
+            float nearRadius = Geometry.ComputeBoundsScreenRadiusSquared(new Aabb(new float3(0f, 0f, 5f), new float3(2f)), Geometry.GetLodView(float3.zero, orthographicProjection));
+            float farRadius = Geometry.ComputeBoundsScreenRadiusSquared(new Aabb(new float3(0f, 0f, 50f), new float3(2f)), Geometry.GetLodView(float3.zero, orthographicProjection));
             if (math.abs(nearRadius - 0.000625f) > 0.000001f || math.abs(nearRadius - farRadius) > 0.000001f)
             {
                 Fail("orthographic tree LOD screen size must not vary with camera distance");
             }
 
-            NativeArray<float> screenSizes = new NativeArray<float>(3, Allocator.Temp);
-            try
+            float* screenSizes = stackalloc float[] { 0.8f, 0.4f, 0.1f };
+            if (FoliageLogic.ComputeLodIndexHysteresis(0.19f * 0.19f, screenSizes, 3, 0, 0.08f) != 0 ||
+                FoliageLogic.ComputeLodIndexHysteresis(0.18f * 0.18f, screenSizes, 3, 0, 0.08f) != 1)
             {
-                screenSizes[0] = 0.8f;
-                screenSizes[1] = 0.4f;
-                screenSizes[2] = 0.1f;
-                if (FoliageLogic.ComputeLodIndexHysteresis(0.19f * 0.19f, screenSizes, 0, 0.08f) != 0 ||
-                    FoliageLogic.ComputeLodIndexHysteresis(0.18f * 0.18f, screenSizes, 0, 0.08f) != 1)
-                {
-                    Fail("coarsening LOD must cross the lower screen threshold");
-                }
-                if (FoliageLogic.ComputeLodIndexHysteresis(0.21f * 0.21f, screenSizes, 1, 0.08f) != 1 ||
-                    FoliageLogic.ComputeLodIndexHysteresis(0.22f * 0.22f, screenSizes, 1, 0.08f) != 0)
-                {
-                    Fail("refining LOD must cross the upper screen threshold");
-                }
-                if (FoliageLogic.ComputeLodIndexHysteresis(0.01f * 0.01f, screenSizes, 0, 0.08f) != 2)
-                {
-                    Fail("a large screen-size jump must reach the final LOD");
-                }
+                Fail("coarsening LOD must cross the lower screen threshold");
             }
-            finally
+            if (FoliageLogic.ComputeLodIndexHysteresis(0.21f * 0.21f, screenSizes, 3, 1, 0.08f) != 1 ||
+                FoliageLogic.ComputeLodIndexHysteresis(0.22f * 0.22f, screenSizes, 3, 1, 0.08f) != 0)
             {
-                screenSizes.Dispose();
+                Fail("refining LOD must cross the upper screen threshold");
+            }
+            if (FoliageLogic.ComputeLodIndexHysteresis(0.01f * 0.01f, screenSizes, 3, 0, 0.08f) != 2)
+            {
+                Fail("a large screen-size jump must reach the final LOD");
             }
 
             float4x4 projection = float4x4.identity;
@@ -333,330 +319,272 @@ namespace Landscape.FoliagePipeline
             {
                 Fail("teleport and projection changes must hard-cut the LOD view");
             }
-
-            AssertDistanceFade();
-            AssertTemporalCatchUp();
         }
 
-        static unsafe void AssertTemporalCatchUp()
+        static void AssertTreeOrder()
         {
-            var sections = new NativeArray<BoundSection>(1, Allocator.TempJob);
-            var visibility = new NativeArray<uint>(1, Allocator.TempJob);
-            var flags = new NativeArray<byte>(1, Allocator.TempJob);
-            var cells = new NativeArray<int>(1, Allocator.TempJob);
-            var bounds = new NativeArray<Aabb>(1, Allocator.TempJob);
-            var sizes = new NativeArray<float>(3, Allocator.TempJob);
-            var masks = new NativeArray<ulong>(1, Allocator.TempJob);
-            var hold = new NativeArray<int>(1, Allocator.TempJob);
-            var now = new NativeArray<int>(1, Allocator.TempJob);
-            var stable = new NativeArray<int>(1, Allocator.TempJob);
-            var screen = new NativeArray<float>(1, Allocator.TempJob);
-            var dither = new NativeArray<byte>(3, Allocator.TempJob);
-            var fade = new NativeArray<float>(3, Allocator.TempJob);
-            try
-            {
-                FrustumPlane* planes = stackalloc FrustumPlane[6];
-                for (int i = 0; i < 6; ++i) { planes[i].normalDist = new float4(0, 0, 0, 1); }
-                flags[0] = FoliageLogic.CellVisible;
-                bounds[0] = new Aabb(new float3(0, 0, 100), new float3(1));
-                sizes[0] = 1f;
-                sizes[1] = 0.4f;
-                sizes[2] = 0.1f;
-                for (int i = 0; i < 3; ++i) { dither[i] = 1; }
-                var cull = new TreeCullLodJob();
-                {
-                    cull.sections = sections;
-                    cull.visibility = visibility;
-                    cull.maxDistance = 512f;
-                    cull.lodHoldProj = float4x4.PerspectiveFov(math.radians(90f), 1f, 0.1f, 1000f);
-                    cull.lodNowProj = cull.lodHoldProj;
-                    cull.temporalStep = 1;
-                    cull.cellFlags = flags;
-                    cull.instanceCell = cells;
-                    cull.bounds = bounds;
-                    cull.lodScreenSizes = sizes;
-                    cull.planes = planes;
-                    cull.chunkMasks = masks;
-                    cull.lodHold = hold;
-                    cull.lodStable = stable;
-                    cull.lodNow = now;
-                    cull.lodScreenSqr = screen;
-                }
-                var advance = new TreeAdvanceFadeJob();
-                {
-                    advance.advance = 1;
-                    advance.ditherEnabled = 1;
-                    advance.step = 0.5f;
-                    advance.lodHold = hold;
-                    advance.lodNow = now;
-                    advance.lodDither = dither;
-                    advance.lodStable = stable;
-                    advance.fadeState = fade;
-                }
-                for (int stage = 0; stage < 4; ++stage)
-                {
-                    int previous = stable[0];
-                    int target = stage < 2 ? previous + 1 : previous - 1;
-                    cull.lodNowOrigin = stage < 2 ? float3.zero : new float3(0, 0, 99);
-                    for (int frame = 0; frame < 3; ++frame)
-                    {
-                        advance.Schedule(cull.Schedule(1, 1)).Complete();
-                        if (masks[0] != 1 || hold[0] != previous || now[0] != target ||
-                            stable[0] != (frame == 2 ? target : previous) ||
-                            math.abs(fade[0] - frame * 0.5f) > 1e-6f)
-                        {
-                            Fail("continuous temporal motion must finish each adjacent fade before advancing or reversing");
-                        }
-                    }
-                }
-                cull.temporalStep = 0;
-                cull.lodNowOrigin = float3.zero;
-                advance.hardCut = 1;
-                advance.Schedule(cull.Schedule(1, 1)).Complete();
-                if (now[0] != 2 || stable[0] != 2 || fade[0] != 1f || fade[1] != 0f)
-                {
-                    Fail("discontinuous temporal views must still hard-cut directly to the requested lod");
-                }
-            }
-            finally
-            {
-                sections.Dispose();
-                visibility.Dispose();
-                flags.Dispose();
-                cells.Dispose();
-                bounds.Dispose();
-                sizes.Dispose();
-                masks.Dispose();
-                hold.Dispose();
-                now.Dispose();
-                stable.Dispose();
-                screen.Dispose();
-                dither.Dispose();
-                fade.Dispose();
-            }
-        }
-
-        static void AssertDistanceFade()
-        {
-            var sizes = new NativeArray<float>(3, Allocator.Temp);
-            try
-            {
-                sizes[0] = 1f;
-                sizes[1] = 0.6f;
-                sizes[2] = 0.3f;
-                const float width = 0.25f;
-                float far = FoliageLogic.DistanceLodFarEdge(sizes[1]);
-                float middleFar = FoliageLogic.DistanceLodFarEdge(sizes[2]);
-                if (math.abs(far - 0.09f) > 1e-6f) { Fail("a lod far edge is the next screen-size threshold squared"); }
-                float band = far + (width * (1f - far));
-                float middleBand = middleFar + (width * (far - middleFar));
-                ExpectDistance(0.9f, sizes, 0, 0, -1, -1, 0f, "coverage above the band stays on the fine stable lod");
-                ExpectDistance(band, sizes, 0, 0, -1, -1, 0f, "the band edge stays on the fine stable lod");
-                ExpectDistance(far, sizes, 0, 1, -1, -1, 0f, "the far edge snaps to the next stable lod");
-                float sample = 0.15f;
-                float expected = (math.rsqrt(far) - math.rsqrt(sample)) / (math.rsqrt(far) - math.rsqrt(band));
-                ExpectDistance(sample, sizes, 0, -1, 0, 1, expected, "distance fade interpolates the inverse square root of squared coverage");
-                if (math.abs(expected - ((sample - far) / (band - far))) < 1e-3f)
-                {
-                    Fail("distance fade must not interpolate linearly in squared screen coverage");
-                }
-                float middleSample = 0.03f;
-                float middleX = (math.rsqrt(middleFar) - math.rsqrt(middleSample)) / (math.rsqrt(middleFar) - math.rsqrt(middleBand));
-                ExpectDistance(middleSample, sizes, 1, -1, 1, 2, middleX, "the middle lod fades into the coarse lod");
-                ExpectDistance(0.001f, sizes, 2, 2, -1, -1, 0f, "the last lod stays stable until distance cull");
-                DistanceFade hard = FoliageLogic.ClassifyDistanceLodAt(sample, sizes, width, 0, 0);
-                if (hard.lod != 0 || hard.fadeOutLod >= 0) { Fail("disabled dither stays on the hard lod"); }
-            }
-            finally
-            {
-                sizes.Dispose();
-            }
-            AssertDistanceJobChain();
-        }
-
-        static void AssertDistanceJobChain()
-        {
-            var chunkMasks = new NativeArray<ulong>(1, Allocator.TempJob);
-            var lodNow = new NativeArray<int>(2, Allocator.TempJob);
-            var screenSqr = new NativeArray<float>(2, Allocator.TempJob);
-            var screenSizes = new NativeArray<float>(3, Allocator.TempJob);
-            var dither = new NativeArray<byte>(3, Allocator.TempJob);
-            var weights = new NativeArray<float>(2, Allocator.TempJob);
-            int slotCount = 3 * FoliageLogic.LodBucketCount;
-            var bucketMasks = new NativeArray<ulong>(slotCount, Allocator.TempJob);
-            var bucketCounts = new NativeArray<int>(slotCount, Allocator.TempJob);
-            var indices = new NativeArray<int>(4, Allocator.TempJob);
-            var packedWeights = new NativeArray<float>(4, Allocator.TempJob);
-            var ranges = new NativeArray<int2>(slotCount, Allocator.TempJob);
-            JobHandle handle = default;
-            try
-            {
-                chunkMasks[0] = 3;
-                lodNow[0] = 0;
-                lodNow[1] = 1;
-                screenSqr[0] = 0.1f;
-                screenSqr[1] = 0.004f;
-                screenSizes[0] = 0.6f;
-                screenSizes[1] = 0.3f;
-                screenSizes[2] = 0.1f;
-                for (int i = 0; i < 3; ++i) { dither[i] = 1; }
-                var emitJob = new TreeEmitDistanceMasksJob();
-                {
-                    emitJob.ditherEnabled = 1;
-                    emitJob.instanceCount = 2;
-                    emitJob.fadeWidth = 0.2f;
-                    emitJob.chunkMasks = chunkMasks;
-                    emitJob.lodNow = lodNow;
-                    emitJob.screenSqr = screenSqr;
-                    emitJob.lodScreenSizes = screenSizes;
-                    emitJob.lodDither = dither;
-                    emitJob.bucketMasks = bucketMasks;
-                    emitJob.bucketCounts = bucketCounts;
-                    emitJob.lodWeight = weights;
-                }
-                handle = emitJob.Schedule();
-                var compactJob = new TreeCompactJob();
-                {
-                    compactJob.instanceCount = 2;
-                    compactJob.weighted = 1;
-                    compactJob.bucketMasks = bucketMasks;
-                    compactJob.candidateWeights = weights;
-                    compactJob.indices = indices;
-                    compactJob.weights = packedWeights;
-                    compactJob.ranges = ranges;
-                }
-                handle = compactJob.Schedule(handle);
-                handle.Complete();
-                if (bucketMasks[FoliageLogic.BucketSlot(0, LodBucket.FadeOut)] != 1 || bucketMasks[FoliageLogic.BucketSlot(1, LodBucket.FadeIn)] != 1 ||
-                    bucketMasks[FoliageLogic.BucketSlot(1, LodBucket.FadeOut)] != 2 || bucketMasks[FoliageLogic.BucketSlot(2, LodBucket.FadeIn)] != 2 ||
-                    weights[0] <= 0f || weights[0] >= 1f || weights[1] <= 0f || weights[1] >= 1f)
-                {
-                    Fail("distance LOD job must preserve adjacent masks and shared instance weights");
-                }
-                int2 fadeInRange = ranges[FoliageLogic.BucketSlot(2, LodBucket.FadeIn)];
-                if (fadeInRange.y != 1 || indices[fadeInRange.x] != 1 || packedWeights[fadeInRange.x] != weights[1])
-                {
-                    Fail("compact ranges must keep each bucket's index and weight in the same slot");
-                }
-            }
-            finally
-            {
-                handle.Complete();
-                bucketMasks.Dispose();
-                bucketCounts.Dispose();
-                indices.Dispose();
-                packedWeights.Dispose();
-                ranges.Dispose();
-                chunkMasks.Dispose();
-                lodNow.Dispose();
-                screenSqr.Dispose();
-                screenSizes.Dispose();
-                dither.Dispose();
-                weights.Dispose();
-            }
-        }
-
-        static void ExpectDistance(float screen, in NativeArray<float> sizes, int rawLod, int lod, int fadeOut, int fadeIn, float x, string message)
-        {
-            DistanceFade fade = FoliageLogic.ClassifyDistanceLodAt(screen, sizes, 0.25f, 1, rawLod);
-            if (fade.lod != lod || fade.fadeOutLod != fadeOut || fade.fadeInLod != fadeIn || math.abs(fade.x - x) > 1e-3f)
-            {
-                Fail(message);
-            }
-        }
-
-        static void AssertShadowJob()
-        {
-            var visibility = new NativeArray<uint>(65, Allocator.TempJob);
-            var source = new NativeArray<ulong>(12, Allocator.TempJob);
-            var masks = new NativeArray<ulong>(12, Allocator.TempJob);
-            var chunks = new NativeArray<ulong>(2, Allocator.TempJob);
-            var weights = new NativeArray<float>(65, Allocator.TempJob);
-            var indices = new NativeArray<int>(195, Allocator.TempJob);
-            var packedWeights = new NativeArray<float>(195, Allocator.TempJob);
-            var ranges = new NativeArray<int2>(6, Allocator.TempJob);
-            try
-            {
-                visibility[0] = 3;
-                visibility[32] = 1;
-                visibility[64] = 2;
-                weights[0] = 0.25f;
-                weights[32] = 0.5f;
-                weights[64] = 0.75f;
-                source[2] = 1UL | (1UL << 32);
-                source[3] = 1;
-                source[10] = source[2];
-                source[11] = 1;
-                for (int view = 0; view < 2; ++view)
-                {
-                    var filter = new TreeFilterMasksJob();
-                    {
-                        filter.visibilityBit = 1u << view;
-                        filter.visibility = visibility;
-                        filter.source = source;
-                        filter.masks = masks;
-                        filter.chunks = chunks;
-                    }
-                    filter.Run();
-                    var compact = new TreeCompactJob();
-                    {
-                        compact.instanceCount = visibility.Length;
-                        compact.weighted = 1;
-                        compact.bucketMasks = masks;
-                        compact.candidateWeights = weights;
-                        compact.indices = indices;
-                        compact.weights = packedWeights;
-                        compact.ranges = ranges;
-                    }
-                    compact.Run();
-                    int second = view == 0 ? 32 : 64;
-                    if (ranges[1].y != 2 || ranges[5].y != 2 || indices[ranges[1].x] != 0 ||
-                        indices[ranges[1].x + 1] != second || indices[ranges[5].x + 1] != second ||
-                        packedWeights[ranges[1].x + 1] != weights[second] || packedWeights[ranges[5].x + 1] != weights[second])
-                    {
-                        Fail("camera and caster filters must preserve both fade buckets, candidate order and same-slot weights, including offscreen casters");
-                    }
-                }
-                if (source[2] != (1UL | (1UL << 32)) || source[3] != 1 || new FoliageRenderSettings().castGrassMainShadows)
-                {
-                    Fail("view filtering must preserve the shared source and grass shadows must default off");
-                }
-            }
-            finally
-            {
-                visibility.Dispose(); source.Dispose(); masks.Dispose(); chunks.Dispose();
-                weights.Dispose(); indices.Dispose(); packedWeights.Dispose(); ranges.Dispose();
-            }
-        }
-
-        static void AssertVisibilityIr()
-        {
-            if (FoliageLogic.Morton2(1, 0) == FoliageLogic.Morton2(0, 1))
-            {
-                Fail("Morton2 must distinguish swapped axes");
-            }
-            if (FoliageLogic.MortonFromLocal(0f, 0f, 16f) >= FoliageLogic.MortonFromLocal(8f, 0f, 16f))
-            {
-                Fail("Morton along +X must increase");
-            }
-
-            uint[] keys = { 8, 2, 5, 2 };
-            int[] order = { 0, 1, 2, 3 };
-            FoliageLogic.SortIndicesByKey(keys, order, 4);
-            if (keys[order[0]] > keys[order[1]] || keys[order[1]] > keys[order[2]] || keys[order[2]] > keys[order[3]])
-            {
-                Fail("SortIndicesByKey must order by Morton key");
-            }
-
+            if (FoliageLogic.Morton2(1, 0) == FoliageLogic.Morton2(0, 1)) { Fail("Morton2 must distinguish swapped axes"); }
+            if (FoliageLogic.MortonFromLocal(0f, 0f, 16f) >= FoliageLogic.MortonFromLocal(8f, 0f, 16f)) { Fail("Morton along +X must increase"); }
             if (FoliageLogic.VisibilityChunkCount(0) != 0 || FoliageLogic.VisibilityChunkCount(64) != 1 || FoliageLogic.VisibilityChunkCount(65) != 2)
             {
                 Fail("chunk count is ceil(n/64)");
             }
-            if (FoliageLogic.PopCount(0) != 0 || FoliageLogic.PopCount(7) != 3 || FoliageLogic.PopCount(ulong.MaxValue) != 64)
+#if UNITY_EDITOR
+            TreeSector sector = new TreeSector();
+            sector.transforms = new List<InstanceTransform>();
+            float2[] points = { new float2(15f, 15f), new float2(1f, 9f), new float2(3f, 1f), new float2(1f, 1f), new float2(9f, 1f), new float2(1f, 3f) };
+            for (int i = 0; i < points.Length; ++i) { sector.transforms.Add(TreeAt(new float3(points[i].x, i, points[i].y) + new float3(100f, 0f, 200f))); }
+            int[] cellCounts = sector.SortTransforms(2, 16, new float3(100f, 0f, 200f));
+            int[] expected = { 3, 2, 5, 4, 1, 0 };
+            if (cellCounts.Length != 4 || cellCounts[0] != 3 || cellCounts[1] != 1 || cellCounts[2] != 1 || cellCounts[3] != 1)
             {
-                Fail("PopCount failed");
+                Fail("baked trees must be counted per occupied cell");
+            }
+            for (int i = 0; i < expected.Length; ++i)
+            {
+                if ((int)sector.transforms[i].position.y != expected[i]) { Fail("baked trees must be ordered by cell, then Morton"); }
+            }
+#endif
+        }
+
+        static InstanceTransform TreeAt(in float3 position)
+        {
+            return new InstanceTransform(position, float3.zero, new float3(1f));
+        }
+
+        static unsafe void AssertTreeAsset()
+        {
+            var candidates = new List<InstanceTransform>();
+            candidates.Add(new InstanceTransform(new float3(3, 4, 5), new float3(0, 1, 0), new float3(2, 3, 2)));
+            candidates.Add(TreeAt(new float3(6, 7, 8)));
+            var bytes = new NativeArray<byte>(FoliageAssetCodec.EncodeTree(1, candidates, new int[] { 2 }), Allocator.Temp);
+            var broken = new NativeArray<byte>(FoliageAssetCodec.EncodeTree(1, candidates, new int[] { 1 }), Allocator.Temp);
+            try
+            {
+                TreeAssetView view = FoliageAssetCodec.OpenTree(bytes, 1);
+                if (view.instanceCount != 2 || view.cellCount != 1 || view.cellCounts[0] != 2 ||
+                    !view.transforms[0].rotation.Equals(candidates[0].rotation) || !view.transforms[1].position.Equals(candidates[1].position))
+                {
+                    Fail("tree candidate asset must round-trip transforms");
+                }
+                if (!RejectsTree(bytes, 0) || !RejectsTree(broken, 1) || !RejectsTree(bytes.GetSubArray(0, bytes.Length - 4), 1))
+                {
+                    Fail("a tree asset that does not match its header must be rejected");
+                }
+            }
+            finally
+            {
+                bytes.Dispose();
+                broken.Dispose();
+            }
+        }
+
+        static bool RejectsTree(NativeArray<byte> bytes, in int treeIndex)
+        {
+            try { FoliageAssetCodec.OpenTree(bytes, treeIndex); }
+            catch (System.IO.InvalidDataException) { return true; }
+            return false;
+        }
+
+        static unsafe void AssertDistanceFade()
+        {
+            float* sizes = stackalloc float[] { 1f, 0.6f, 0.3f };
+            const float far = 0.09f;
+            const float middleFar = 0.0225f;
+            const float band = far + (0.25f * (1f - far));
+            const float middleBand = middleFar + (0.25f * (far - middleFar));
+            ExpectDistance(0.9f, sizes, 7, 0, 0, 0f, "coverage above the band stays on the fine stable lod");
+            ExpectDistance(band, sizes, 7, 0, 0, 0f, "the band edge stays on the fine stable lod");
+            ExpectDistance(far * 1.001f, sizes, 7, 1, 1, 0f, "the far edge snaps to the next stable lod");
+            float sample = 0.15f;
+            float expected = (math.rsqrt(far) - math.rsqrt(sample)) / (math.rsqrt(far) - math.rsqrt(band));
+            ExpectDistance(sample, sizes, 7, 0, 1, expected, "distance fade interpolates the inverse square root of squared coverage");
+            if (math.abs(expected - ((sample - far) / (band - far))) < 1e-3f)
+            {
+                Fail("distance fade must not interpolate linearly in squared screen coverage");
+            }
+            float middleSample = 0.03f;
+            float middleX = (math.rsqrt(middleFar) - math.rsqrt(middleSample)) / (math.rsqrt(middleFar) - math.rsqrt(middleBand));
+            ExpectDistance(middleSample, sizes, 7, 1, 2, middleX, "the middle lod fades into the coarse lod");
+            ExpectDistance(0.001f, sizes, 7, 2, 2, 0f, "the last lod stays stable until distance cull");
+            ExpectDistance(sample, sizes, 5, 0, 0, 0f, "a lod pair without dither stays on the hard lod");
+            if (FoliageLogic.QuantizeFadeWeight(0f) != 1u || FoliageLogic.QuantizeFadeWeight(1f) != 255u)
+            {
+                Fail("a fade entry must keep a non-zero weight so one side of the pair always covers each pixel");
+            }
+        }
+
+        static unsafe void ExpectDistance(float screen, float* sizes, uint ditherMask, int hold, int now, float weight, string message)
+        {
+            int actualHold = FoliageLogic.ComputeDistanceLod(screen, sizes, 3, ditherMask, 0.25f, out int actualNow, out uint actualWeight);
+            if (actualHold != hold || actualNow != now || (hold != now && math.abs((actualWeight / 255f) - weight) > 0.003f)) { Fail(message); }
+        }
+
+        // One species with three LODs, driven through the asset, the build jobs and the CPU visibility chain.
+        class TreeFixture : IDisposable
+        {
+            public readonly TreeFieldData data;
+            public readonly TreeVisibilityCpu backend;
+            public readonly TreeView view = new TreeView();
+            public TreeViewSettings settings;
+            private NativeArray<byte> m_Asset;
+
+            public TreeFixture(List<InstanceTransform> trees, int[] cellCounts, in TreeLodFadeMode fadeMode)
+            {
+                m_Asset = new NativeArray<byte>(FoliageAssetCodec.EncodeTree(0, trees, cellCounts), Allocator.Persistent);
+                data = new TreeFieldData(1, new float[1], 1, float3.zero, new float3(1f));
+                MeshLodInfo[] lodInfos = new MeshLodInfo[3];
+                lodInfos[0].screenSize = 1f;
+                lodInfos[1].screenSize = 0.4f;
+                lodInfos[2].screenSize = 0.1f;
+                data.AddSpecies(0, FoliageAssetCodec.OpenTree(m_Asset, 0), new Aabb(float3.zero, new float3(1f)), lodInfos, 7u);
+                data.ScheduleBuild().Complete();
+                data.ReleaseBuild();
+                backend = new TreeVisibilityCpu(data);
+                view.cpu = new TreeCpuView(data);
+                settings.cullDistance = 512f;
+                settings.lodHysteresis = 0.08f;
+                settings.fadeWidth = 0.25f;
+                settings.fadeDuration = 1f;
+                settings.deltaTime = 0.5f;
+                settings.allowFade = true;
+                settings.fadeMode = fadeMode;
             }
 
+            public unsafe void Run(in float3 origin, in float4 colorPlane, params float4[] cascadePlanes)
+            {
+                FrustumPlane* planes = stackalloc FrustumPlane[1];
+                FrustumPlane* shadowPlanes = stackalloc FrustumPlane[4 * TreeVisibilityGpu.MaxPlanes];
+                planes[0].normalDist = colorPlane;
+                FoliageView foliage = default;
+                foliage.origin = origin;
+                foliage.lodProjection = float4x4.PerspectiveFov(math.radians(90f), 1f, 0.1f, 1000f);
+                foliage.planes = planes;
+                foliage.planeCount = 1;
+                foliage.shadowPlanes = shadowPlanes;
+                for (int i = 0; i < cascadePlanes.Length; ++i)
+                {
+                    shadowPlanes[i * TreeVisibilityGpu.MaxPlanes].normalDist = cascadePlanes[i];
+                    foliage.shadowPlaneCounts[i] = 1;
+                }
+                view.Begin(foliage, settings);
+                view.advance = true;
+                backend.Cull(view, foliage, settings).Complete();
+            }
+
+            public int ViewTotal(in int viewIndex)
+            {
+                int total = 0;
+                for (int i = 0; i < data.segmentsPerView; ++i) { total += backend.Segment(viewIndex, i).y; }
+                return total;
+            }
+
+            public uint Entry(in int viewIndex, in int lod, in LodBucket bucket, in int slot)
+            {
+                int2 segment = backend.Segment(viewIndex, (lod * FoliageLogic.LodBucketCount) + (int)bucket);
+                return slot < segment.y ? backend.arena[segment.x + slot] : uint.MaxValue;
+            }
+
+            public void Dispose()
+            {
+                view.Dispose();
+                backend.Release();
+                data.Release();
+                m_Asset.Dispose();
+            }
+        }
+
+        static void AssertTemporalCatchUp()
+        {
+            float4 everything = new float4(0, 0, 0, 1);
+            var trees = new List<InstanceTransform>();
+            trees.Add(TreeAt(new float3(0, 0, 6)));
+            using (var fixture = new TreeFixture(trees, new int[] { 1 }, TreeLodFadeMode.Temporal))
+            {
+                float3 near = new float3(0, 0, 5);
+                fixture.Run(near, everything);
+                for (int stage = 0; stage < 4; ++stage)
+                {
+                    int previous = FoliageLogic.LodStable(fixture.view.cpu.lodState[0]);
+                    int target = stage < 2 ? previous + 1 : previous - 1;
+                    for (int frame = 0; frame < 3; ++frame)
+                    {
+                        fixture.Run(stage < 2 ? float3.zero : near, everything);
+                        uint state = fixture.view.cpu.lodState[0];
+                        int expected = frame == 2 ? target : previous;
+                        if (FoliageLogic.LodHold(state) != expected || FoliageLogic.LodNow(state) != target || FoliageLogic.LodStable(state) != expected ||
+                            math.abs(fixture.view.cpu.fades[0].alpha - (frame * 0.5f)) > 1e-6f)
+                        {
+                            Fail("continuous temporal motion must finish each adjacent fade before advancing or reversing");
+                        }
+                        uint weight = FoliageLogic.QuantizeFadeWeight(1f - (frame * 0.5f)) << 24;
+                        if (frame < 2 && (fixture.ViewTotal(0) != 2 || fixture.Entry(0, previous, LodBucket.Fade, 0) != weight ||
+                            fixture.Entry(0, target, LodBucket.Fade, 0) != (weight | FoliageLogic.TreeEntrySide)))
+                        {
+                            Fail("a temporal fade must write one outgoing and one incoming entry with the same weight");
+                        }
+                        if (frame == 2 && (fixture.ViewTotal(0) != 1 || fixture.Entry(0, target, LodBucket.Stable, 0) != 0u))
+                        {
+                            Fail("a finished temporal fade must return to one stable entry");
+                        }
+                    }
+                }
+                fixture.Run(new float3(0, 0, -100), everything);
+                if (FoliageLogic.LodStable(fixture.view.cpu.lodState[0]) != 2 || fixture.view.cpu.fades[0].fading != 0u ||
+                    fixture.Entry(0, 2, LodBucket.Stable, 0) != 0u)
+                {
+                    Fail("discontinuous temporal views must hard-cut directly to the requested lod");
+                }
+            }
+        }
+
+        static void AssertTreeArena()
+        {
+            float4 everything = new float4(0, 0, 0, 1);
+            var trees = new List<InstanceTransform>();
+            for (int i = 0; i < 130; ++i) { trees.Add(TreeAt(new float3(i % 8, 0, i < 64 ? 10 : i < 128 ? 200 : 400))); }
+            using (var fixture = new TreeFixture(trees, new int[] { 60, 70 }, TreeLodFadeMode.Temporal))
+            {
+                float4 near = new float4(0, 0, -1, 100);
+                float4 far = new float4(0, 0, 1, -150);
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    fixture.Run(float3.zero, near, everything, far);
+                    if (fixture.ViewTotal(0) != 64 || fixture.ViewTotal(1) != 130 || fixture.ViewTotal(2) != 66)
+                    {
+                        Fail("each view must keep its own casters, including the ones outside the camera");
+                    }
+                    for (int i = 0; i < 66; ++i)
+                    {
+                        if (fixture.Entry(2, 2, LodBucket.Stable, i) != 64 + i) { Fail("a segment must keep candidate order across chunks"); }
+                    }
+                    fixture.Run(float3.zero, near);
+                    if (fixture.ViewTotal(0) != 64 || FoliageLogic.LodViews(fixture.view.cpu.lodState[70]) != 0u || fixture.view.cpu.chunkViews[1] == 0)
+                    {
+                        Fail("a chunk that lost its last view must be processed once more to clear its state");
+                    }
+                    fixture.Run(float3.zero, near);
+                    if (fixture.ViewTotal(0) != 64 || fixture.view.cpu.chunkViews[1] != 0) { Fail("a cleared chunk must stay idle"); }
+                }
+            }
+
+            trees.Clear();
+            trees.Add(TreeAt(new float3(0, 0, 1.1f)));
+            using (var fixture = new TreeFixture(trees, new int[] { 1 }, TreeLodFadeMode.Distance))
+            {
+                fixture.Run(float3.zero, everything, everything);
+                uint weight = fixture.Entry(0, 0, LodBucket.Fade, 0);
+                if (weight == uint.MaxValue || (weight >> 24) == 0u || fixture.Entry(0, 1, LodBucket.Fade, 0) != (weight | FoliageLogic.TreeEntrySide) ||
+                    fixture.Entry(1, 0, LodBucket.Fade, 0) != weight || fixture.Entry(1, 1, LodBucket.Fade, 0) != (weight | FoliageLogic.TreeEntrySide))
+                {
+                    Fail("the camera and its cascades must share each distance fade pair and weight");
+                }
+            }
+            if (new FoliageRenderSettings().castGrassMainShadows) { Fail("grass shadows must default off"); }
+        }
+
+        static void AssertCellTerrain()
+        {
             float[] ridge = new float[16];
             ridge[5] = 50f;
             ridge[6] = 50f;
@@ -672,36 +600,35 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        static byte CellTerrainFlag(float[] heights, in int heightRes)
+        static unsafe byte CellTerrainFlag(float[] heights, in int heightRes)
         {
-            var cellVisible = new NativeArray<byte>(1, Allocator.TempJob);
-            var cellBounds = new NativeArray<BoundSection>(1, Allocator.TempJob);
+            var cells = new NativeArray<Aabb>(1, Allocator.TempJob);
             var nativeHeights = new NativeArray<float>(heights, Allocator.TempJob);
             var cellFlags = new NativeArray<byte>(1, Allocator.TempJob);
             try
             {
-                cellVisible[0] = 1;
-                BoundSection section = default;
-                section.boundBox = new Aabb(new float3(20.5f, 1.5f, 20.5f), new float3(1f, 1f, 1f));
-                cellBounds[0] = section;
-                var terrainJob = new TreeCellTerrainJob();
+                FrustumPlane* planes = stackalloc FrustumPlane[1];
+                planes[0].normalDist = new float4(0, 0, 0, 1);
+                cells[0] = new Aabb(new float3(20.5f, 1.5f, 20.5f), new float3(1f, 1f, 1f));
+                var cellJob = new TreeCullCellsJob();
                 {
-                    terrainJob.heightRes = heightRes;
-                    terrainJob.viewOrigin = new float3(0f, 1f, 0f);
-                    terrainJob.terrainPos = float3.zero;
-                    terrainJob.terrainSize = new float3(24f, 50f, 24f);
-                    terrainJob.cellVisible = cellVisible;
-                    terrainJob.cellBounds = cellBounds;
-                    terrainJob.heights = nativeHeights;
-                    terrainJob.cellFlags = cellFlags;
+                    cellJob.planes = planes;
+                    cellJob.planeCount = 1;
+                    cellJob.maxDistance = 512f;
+                    cellJob.heightRes = heightRes;
+                    cellJob.viewOrigin = new float3(0f, 1f, 0f);
+                    cellJob.terrainPos = float3.zero;
+                    cellJob.terrainSize = new float3(24f, 50f, 24f);
+                    cellJob.cells = cells;
+                    cellJob.heights = nativeHeights;
+                    cellJob.cellFlags = cellFlags;
                 }
-                terrainJob.Schedule(1, 1).Complete();
+                cellJob.Schedule(1, 1).Complete();
                 return cellFlags[0];
             }
             finally
             {
-                cellVisible.Dispose();
-                cellBounds.Dispose();
+                cells.Dispose();
                 nativeHeights.Dispose();
                 cellFlags.Dispose();
             }

@@ -182,28 +182,30 @@ namespace Landscape.FoliagePipeline
     public static class Geometry
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Aabb CalculateWorldBound(in Aabb bound, in Matrix4x4 matrix)
+        public static Aabb CalculateWorldBound(in Aabb bound, in TreeElement element)
         {
-            float4 center = matrix * new float4(bound.center.x, bound.center.y, bound.center.z, 1);
-            float4 extents = math.abs(matrix.GetColumn(0) * bound.extents.x) + math.abs(matrix.GetColumn(1) * bound.extents.y) + math.abs(matrix.GetColumn(2) * bound.extents.z);
-            return new Aabb(center.xyz, extents.xyz * 2);
+            float4 center = new float4(bound.center, 1f);
+            Aabb box = default;
+            box.center = new float3(math.dot(element.rowX, center), math.dot(element.rowY, center), math.dot(element.rowZ, center));
+            box.extents = new float3(math.dot(math.abs(element.rowX.xyz), bound.extents), math.dot(math.abs(element.rowY.xyz), bound.extents), math.dot(math.abs(element.rowZ.xyz), bound.extents));
+            return box;
         }
 
-        public static Aabb CalculateWorldBound(in Aabb bound, in float4x4 matrix)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static unsafe bool InsidePlanes(in Aabb box, FrustumPlane* planes, in int planeCount)
         {
-            return CalculateWorldBound(bound, (Matrix4x4)matrix);
+            for (int i = 0; i < planeCount; ++i)
+            {
+                float4 plane = planes[i].normalDist;
+                if (math.dot(plane.xyz, box.center) + plane.w + math.dot(math.abs(plane.xyz), box.extents) < 0f) { return false; }
+            }
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Squared(in float a)
         {
             return a * a;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float DistSquared(in float3 v1, in float3 v2)
-        {
-            return Squared(v2.x - v1.x) + Squared(v2.y - v1.y) + Squared(v2.z - v1.z);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -231,15 +233,19 @@ namespace Landscape.FoliagePipeline
                 new float4(0f, 0f, 1f, 0f), new float4(0f, 0f, 0f, 1f));
         }
 
+        // view.w is the vertical projection scale; it is negative for orthographic views, which do not shrink with distance.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float ComputeBoundsScreenRadiusSquared(in float sphereRadius, in float3 boundOrigin, in float3 viewOrigin, in float4x4 projMatrix)
+        public static float4 GetLodView(in float3 viewOrigin, in float4x4 lodProjection)
         {
-            float DistSqr = DistSquared(boundOrigin, viewOrigin);
-            float ScreenMultiple = 0.5f * projMatrix.c1.y * sphereRadius;
-
-            return (ScreenMultiple * ScreenMultiple) / (projMatrix.c3.w > 0.5f ? 1f : math.max(1f, DistSqr));
+            return new float4(viewOrigin, lodProjection.c3.w > 0.5f ? -lodProjection.c1.y : lodProjection.c1.y);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float ComputeBoundsScreenRadiusSquared(in Aabb box, in float4 lodView)
+        {
+            float scale = 0.5f * lodView.w * math.cmax(box.extents);
+            return scale * scale / (lodView.w < 0f ? 1f : math.max(1f, math.distancesq(box.center, lodView.xyz)));
+        }
 
         //Debug
         public static Color[] LODColors = new Color[7] { new Color(1, 1, 1, 1), new Color(1, 0, 0, 1), new Color(0, 1, 0, 1), new Color(0, 0, 1, 1), new Color(1, 1, 0, 1), new Color(1, 0, 1, 1), new Color(0, 1, 1, 1) };
