@@ -161,30 +161,37 @@ namespace Landscape.FoliagePipeline
             m_Building = true;
         }
 
-        // Swaps in a finished scatter. Until then the page keeps drawing its previous buffer.
+        // Swaps in a finished scatter; until then the page keeps drawing its previous buffer. A density that changed
+        // meanwhile starts the next one, so a continuous change still shows its intermediate steps.
         internal void Commit()
         {
             if (!m_Building || !m_Build.handle.IsCompleted) { return; }
             m_Build.handle.Complete();
-            bool current = math.all(m_Build.scale.share == m_Scale.share);
-            if (current)
+            int last = m_Counts.Length - 1;
+            int total = m_Build.offsets[last] + m_Build.counts[last];
+            if (!FoliageResidency.TryReserveUpload(Time.frameCount, (long)total * ElementSize)) { return; }
+            try
             {
-                int last = m_Counts.Length - 1;
-                int total = m_Build.offsets[last] + m_Build.counts[last];
-                if (!FoliageResidency.TryReserveUpload(Time.frameCount, (long)total * ElementSize)) { return; }
                 ReleaseBuffer();
-                m_Build.counts.CopyTo(m_Counts);
-                m_Build.offsets.CopyTo(m_Offsets);
                 if (total > 0)
                 {
                     m_Buffer = new ComputeBuffer(total, ElementSize);
-                    m_Buffer.SetData(m_Build.elements, 0, 0, total);
                     FoliageResidency.TrackGrassBuffer((long)total * ElementSize);
+                    m_Buffer.SetData(m_Build.elements, 0, 0, total);
                 }
+                m_Build.counts.CopyTo(m_Counts);
+                m_Build.offsets.CopyTo(m_Offsets);
+            }
+            catch (Exception exception)
+            {
+                // The page stays empty until it is resident again; the rest of the frame is unaffected.
+                Release();
+                Debug.LogException(exception);
+                return;
             }
             m_Building = false;
             m_Build.Dispose(default);
-            if (!current) { StartBuild(); }
+            if (math.any(m_Build.scale.share != m_Scale.share)) { StartBuild(); }
         }
 
         private void ReleaseBuffer()

@@ -73,7 +73,7 @@ Docs/                       验收记录与证据
 
 之后每个 Pass 只 `Draw`。关闭 `drawGrass` 或 `drawTrees` 时，对应组件不参与准备。草在组件盒之外仍然执行 `Cull` 与 `Pack`；树只在组件盒可见，或本次存在主光级联时执行。
 
-主光 Pass 的事件早于深度和颜色 Pass。它执行时先把各级联平面写入 `FoliageCameraData.shadowPlanes`，再完成准备，因此颜色与全部级联在同一次 `Cull` 和 `Pack` 里得到结果。随后它绑定阴影图，逐级联只对通过组件盒测试的投射组件调用 `Draw(Shadow)`。树使用该级联自己的段，草沿用本次颜色可见页和 run。
+主光 Pass 的事件早于深度和颜色 Pass。它录制时把各级联的平面、球和光方向写入 `FoliageCameraData`，执行时先完成准备，因此颜色与全部级联在同一次 `Cull` 和 `Pack` 里得到结果。随后它绑定阴影图，逐级联只对通过组件盒测试的投射组件调用 `Draw(Shadow)`。树使用该级联自己的段，草使用该级联自己的 run 列表。
 
 主光 Pass 在没有草或树投射体、URP 未启用主光阴影、阴影距离不大于 0、级联数超出 1 到 4，或需要向已有阴影图追加绘制但该纹理无效时直接返回。此时 `treePreZ` 开启由深度 Pass 准备，关闭由颜色 Pass 准备。`treePreZ` 默认开启。
 
@@ -115,7 +115,7 @@ Docs/                       验收记录与证据
 
 ### 6.1 组件
 
-`GrassComponent` 菜单名为 `HG/Foliage/Grass Component`。`numSection` 序列化默认值是 16。`BuildTerrainGrass` 会把它写成 `(heightmapResolution - 1) / 32`。`heightmapResolution - 1` 能被 32 整除时，每格恰好覆盖 32 个高度图采样；世界尺寸由 `TerrainData.size` 决定。`UpdateTerrainGrass` 与 `OnSave` 每次都从高度图重建格盒，各向多取一个采样以覆盖着色器的双线性过滤，并计入 Terrain 的 Y 位置。
+`GrassComponent` 菜单名为 `HG/Foliage/Grass Component`。`numSection` 序列化默认值是 16。`BuildTerrainGrass` 会把它写成 `(heightmapResolution - 1) / 32`。`heightmapResolution - 1` 能被 32 整除时，每格恰好覆盖 32 个高度图采样。格的世界尺寸是 `TerrainData.size / numSection`，与高度图分辨率无关。`UpdateTerrainGrass` 与 `OnSave` 每次都从高度图重建格盒，取该格范围内含边界的全部采样，并计入 Terrain 的 Y 位置。着色器用 `_TerrainHeightTransform` 把 Terrain 本地坐标映射到采样点中心。
 
 进入 Play 且注册成功时，组件记下 `detailObjectDistance`，再把 Terrain 的该距离设为 0，从而停用引擎内置草。注销或注册失败时写回原距离。运行距离优先取组件覆盖值，否则取记下的距离乘 `grassDistanceScale`。
 
@@ -140,7 +140,7 @@ detail = density - base
 
 加载是异步的。页被取消或 Terrain 退出驻留时增加代次，过期回调只卸载自己的资产。撒点完成的页每帧最多上传 4 MiB，且至少放行一页。`FoliageResidency.GrassBytes` 给出当前实际占用。
 
-运行中 `detailObjectDensity` 或材质 `_ScaleDensity` 变化时只重建已驻留页的 scatter，不改烘焙文件。
+运行中 `detailObjectDensity` 或材质 `_ScaleDensity` 变化时只重建已驻留页的 scatter，不改烘焙文件。撒点期间密度又变时，先换入已完成的结果，再按新密度重撒。
 
 ### 6.4 撒点与绘制
 
@@ -150,7 +150,7 @@ detail = density - base
 
 密度缩放使用 `FoliageLogic.ScaleGrassCount`。基础层与细节页使用不同的 layer 参与哈希，避免两条层选出同一批实例。
 
-页内先排全部格的常驻层，再排全部格的消退层，常驻层占比为材质的 `_ScaleDensity`。着色器的 `PerVertexFade` 让全部实例在 `_AlphaFadeness` 的 `x` 到 `x + y` 之间缩小到零，消退层另在 `z` 到 `z + w` 之间提前缩小到零。`SectionCullingJob` 输出每格到视点的最近距离，`GrassCellLayers` 据此决定该格提交两层、只提交常驻层或整格跳过。被跳过的实例在着色器中都已是零面积。
+页内先排全部格的常驻层，再排全部格的消退层，常驻层占比为材质的 `_ScaleDensity`。着色器的 `PerVertexFade` 让全部实例在 `_AlphaFadeness` 的 `x` 到 `x + y` 之间缩小到零，消退层另在 `z` 到 `z + w` 之间提前缩小到零。`SectionCullingJob` 的视锥测试把格盒按草叶伸出的范围外扩，并输出每格到视点的最近距离，`GrassCellLayers` 据此决定该格提交两层、只提交常驻层或整格跳过。被跳过的实例在着色器中都已是零面积。
 
 可见 run 在 `Pack` 时由 `FoliageLogic.MergeVisibleRuns` 生成一次。颜色相机一份列表，由深度和颜色 Pass 共用；每个投影级联各一份。实例区间首尾相接的可见格合成一段，可以跨行；计数为 0 的格不打断 run，被剔除且有实例的格打断 run。绘制调用 `DrawMeshInstancedProcedural`，网格和材质取 `meshes[0]`、`materials[0]`，`_InstanceOffset` 为该 run 的起点。
 
@@ -172,7 +172,7 @@ Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 
 每个驻留的 Terrain 有一份 `TreeField`，由 `TreeComponent` 持有。它拥有全部树种的候选、每相机视图和 GPU 资源；`TreeSector` 只提供网格、材质和 LOD。
 
-全部树种资产返回后，`TreeFieldData` 直接读取资产内存，用 Burst Job 生成 48 字节的 `TreeElement` 三行矩阵、块盒和格盒。Job 完成的那一帧上传候选、卸载资产并参与绘制。实例包围盒在剔除时由矩阵推出。单个 Terrain 最多 65,535 个块，约 419 万棵，在加载时检查。
+全部树种资产返回后，`TreeFieldData` 直接读取资产内存，用 Burst Job 生成 48 字节的 `TreeElement` 三行矩阵、块盒和格盒。Job 完成的那一帧上传候选、卸载资产并参与绘制。实例包围盒在剔除时由矩阵推出。单个 Terrain 最多 65,535 个块，约 419 万棵，并且实例缓冲不能超过 `SystemInfo.maxGraphicsBufferSize`。上限在加载时逐树种检查，超出的树种报错并跳过。
 
 两个后端执行相同阶段并输出相同布局：
 
@@ -184,7 +184,7 @@ Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 计数：每段每块的数量 → 一次前缀和 → 按候选顺序写入 Arena
 ```
 
-实例状态保存 hold、now、stable、各 View 的可见位和距离权重。LOD 只对颜色可见候选与级联投射候选的并集计算。一个块失去最后一个 View 后再处理一帧，用来清零状态和计数，之后不再参与；重置或 View 数增加时激活全部块。
+实例状态保存 hold、now、stable、各 View 的可见位和距离权重。LOD 只对颜色可见候选与级联投射候选的并集计算。实例离开全部 View 时清除 LOD 历史，再次出现时直接取当前档。一个块失去最后一个 View 后再处理一帧，用来清零状态和计数，之后不再参与；重置或 View 数增加时激活全部块。
 
 Arena entry 是 `实例 23 bit | 淡化侧 1 bit | 权重 8 bit`，Stable 的权重为 0。顶点着色器用本次绘制固定的 `_TreeSegment` 从 `_TreeOffsetBuffer` 读取段起点，再加 `SV_InstanceID` 取得 entry。
 
@@ -194,7 +194,7 @@ GPU 后端是 `TreeVisibility.compute`，核为 `PrepareView`、`CullCells`、`C
 
 ### 7.3 遮挡
 
-地形遮挡在两种后端使用同一保守测试：格盒采样高度图，比较盒底与地形。高度数据在创建 `TreeField` 时采样一次。
+地形遮挡在两种后端使用同一测试：从视点向格盒四角和中心各取一条线，沿途地形都高过盒顶时才算遮挡。视点位于格内时不做遮挡。高度数据在创建 `TreeField` 时采样一次。
 
 层次 Z 缓冲只在 GPU 后端且遮挡模式含 `Hzb` 时生效。它在颜色 Pass 末尾用当前相机深度构建，分辨率 64×32，并保存与该深度 `TextureUVOrigin` 一致的投影。下一帧只有帧号差为 1、且视点连续时才使用。正交投影、MSAA 或缺少深度时不构建。关闭该选项或视点不连续时作废本视图的有效状态，不沿用上一帧深度。缺少层次 Z 缓冲时保留其余 GPU 可见性结果。
 
@@ -280,4 +280,4 @@ tree_{treeIndex}.bytes
 
 停用组件时注销驻留、释放 Native 集合和 GPU 缓冲，并恢复 Terrain 内置绘制距离。`TreeField` 等待进行中的 Job 结束后再释放候选、视图和计算缓冲。Renderer 释放时释放层次 Z 缓冲和各树组件持有的视图。
 
-页或扇区在分配中途失败时释放已经拿到的缓冲和租约，不留下半套资源。
+草页退出驻留时，仍被 scatter 读取的内存在该 Job 之后释放，不等待它完成。草页换入时分配失败，则释放该页并记录一次，其余植被不受影响。

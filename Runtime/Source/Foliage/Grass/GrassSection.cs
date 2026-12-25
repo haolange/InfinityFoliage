@@ -21,7 +21,6 @@ namespace Landscape.FoliagePipeline
 
     internal static class GrassShaderID
     {
-        internal static int TerrainSize = Shader.PropertyToID("_TerrainSize");
         internal static int PageTransform = Shader.PropertyToID("_GrassPageTransform");
         internal static int SizeRange = Shader.PropertyToID("_GrassSizeRange");
         internal static int FadeDensity = Shader.PropertyToID("_ScaleDensity");
@@ -29,6 +28,7 @@ namespace Landscape.FoliagePipeline
         internal static int InstanceOffset = Shader.PropertyToID("_InstanceOffset");
         internal static int ElementBuffer = Shader.PropertyToID("_GrassElementBuffer");
         internal static int TerrainHeightmap = Shader.PropertyToID("_TerrainHeightmap");
+        internal static int TerrainHeightTransform = Shader.PropertyToID("_TerrainHeightTransform");
         internal static int TerrainPivotScaleY = Shader.PropertyToID("_TerrainPivotScaleY");
     }
 

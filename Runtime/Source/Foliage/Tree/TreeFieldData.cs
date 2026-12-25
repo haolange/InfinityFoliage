@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Jobs;
 using Unity.Mathematics;
+using UnityEngine;
 
 namespace Landscape.FoliagePipeline
 {
@@ -55,9 +56,11 @@ namespace Landscape.FoliagePipeline
         public unsafe void AddSpecies(in int index, in TreeAssetView view, in Aabb bound, MeshLodInfo[] lodInfos, in uint ditherMask)
         {
             int chunkCount = FoliageLogic.VisibilityChunkCount(view.instanceCount);
-            if (m_BuildChunks.Count + chunkCount > FoliageLogic.MaxTreeChunk)
+            long chunkBytes = FoliageLogic.VisibilityChunkWidth * (long)sizeof(TreeElement);
+            long maxChunkCount = math.min(FoliageLogic.MaxTreeChunk, SystemInfo.maxGraphicsBufferSize / chunkBytes);
+            if (m_BuildChunks.Count + chunkCount > maxChunkCount)
             {
-                throw new InvalidOperationException("Tree species " + index + " exceeds the " + FoliageLogic.MaxTreeChunk + " chunks one Terrain can hold.");
+                throw new InvalidOperationException("Tree species " + index + " exceeds the " + maxChunkCount + " chunks one Terrain can hold on this device.");
             }
             TreeSpecies tree;
             tree.bound = bound;

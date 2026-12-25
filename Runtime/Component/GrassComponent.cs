@@ -36,30 +36,6 @@ namespace Landscape.FoliagePipeline
         public GrassBoundsMode boundsMode = GrassBoundsMode.Cells;
 #endif
 
-        internal int sectorSize
-        {
-            get
-            {
-                return terrainData.heightmapResolution - 1;
-            }
-        }
-
-        public int sectionSize
-        {
-            get
-            {
-                return sectorSize / numSection;
-            }
-        }
-
-        internal float terrainScaleY
-        {
-            get
-            {
-                return terrainData.size.y;
-            }
-        }
-
         [HideInInspector]
         public GrassSector[] grassSectors;
 
@@ -133,9 +109,12 @@ namespace Landscape.FoliagePipeline
                 terrain.detailObjectDistance = 0;
                 boundSector.BuildNativeCollection();
                 m_PropertyBlock = new MaterialPropertyBlock();
-                m_PropertyBlock.SetInt(GrassShaderID.TerrainSize, sectorSize);
+                // Terrain corners sit on texel centers, so positions map to [0.5, resolution - 0.5] texels.
+                float resolution = terrainData.heightmapResolution;
+                float2 heightScale = (resolution - 1f) / (resolution * ((float3)terrainData.size).xz);
+                m_PropertyBlock.SetVector(GrassShaderID.TerrainHeightTransform, new float4(heightScale, 0.5f / resolution, 0.5f / resolution));
                 m_PropertyBlock.SetTexture(GrassShaderID.TerrainHeightmap, terrainData.heightmapTexture);
-                m_PropertyBlock.SetVector(GrassShaderID.TerrainPivotScaleY, new float4(transform.position, terrainScaleY));
+                m_PropertyBlock.SetVector(GrassShaderID.TerrainPivotScaleY, new float4(transform.position, terrainData.size.y));
 
                 m_DensityScale = Mathf.Clamp01(terrain.detailObjectDensity);
                 m_Reach = 0f;
@@ -191,9 +170,9 @@ namespace Landscape.FoliagePipeline
         {
             if (Application.isPlaying) { return; }
             terrain = GetComponent<Terrain>();
-            terrainData = GetComponent<TerrainCollider>().terrainData;
-            boundSector = new BoundSector(numSection, sectorSize, sectionSize, transform.position, terrainData.bounds);
-            boundSector.BuildBounds(sectorSize, sectionSize, transform.position, terrainData);
+            terrainData = terrain.terrainData;
+            boundSector = new BoundSector(transform.position, terrainData.bounds);
+            boundSector.BuildSections(numSection, transform.position, terrainData);
         }
 
         private void DrawBounds()
@@ -255,7 +234,7 @@ namespace Landscape.FoliagePipeline
         public override void Cull(CommandBuffer cmdBuffer, in FoliageView view, in NativeList<JobHandle> taskHandles)
         {
             if (!m_RuntimeReady || !m_Resident || view.isShadow) { return; }
-            taskHandles.Add(boundSector.Cull(ResolveDrawDistance(m_RenderSettings), new float4(view.origin, 1), view.planes));
+            taskHandles.Add(boundSector.Cull(ResolveDrawDistance(m_RenderSettings), m_Reach.xyx, new float4(view.origin, 1), view.planes));
         }
 
         // The runs belong to this camera render only; PreZ and Forward share one list and each cascade has its own.

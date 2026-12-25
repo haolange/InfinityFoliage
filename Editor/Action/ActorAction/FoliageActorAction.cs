@@ -157,7 +157,7 @@ namespace Landscape.FoliagePipeline.Editor
                 {
                     TreeSector sector = treeComponent.treeSectors[i];
                     if (sector == null || sector.transforms == null) { throw new InvalidOperationException("Tree candidates were not generated."); }
-                    int[] cellCounts = sector.SortTransforms(treeComponent.numSection, terrainData.heightmapResolution - 1, selectObject.transform.position);
+                    int[] cellCounts = sector.SortTransforms(treeComponent.numSection, selectObject.transform.position, terrainData.size);
                     entries.Add(new FoliageAssetWriter.Entry("tree_" + sector.treeIndex, FoliageAssetCodec.EncodeTree(sector.treeIndex, sector.transforms, cellCounts)));
                 }
                 treeRequests.Add(new FoliageAssetWriter.Request(assetKey, "tree_", entries));

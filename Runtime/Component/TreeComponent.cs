@@ -240,8 +240,7 @@ namespace Landscape.FoliagePipeline
             if (Application.isPlaying) { return; }
             terrain = GetComponent<Terrain>();
             terrainData = terrain.terrainData;
-            int size = terrainData.heightmapResolution - 1;
-            boundSector = new BoundSector(0, size, 0, transform.position, terrainData.bounds, false);
+            boundSector = new BoundSector(transform.position, terrainData.bounds);
         }
 
         private void DrawBounds()

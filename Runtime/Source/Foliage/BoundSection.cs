@@ -1,5 +1,4 @@
 using System;
-using Unity.Mathematics;
 
 namespace Landscape.FoliagePipeline
 {
@@ -7,11 +6,10 @@ namespace Landscape.FoliagePipeline
     public struct BoundSection : IEquatable<BoundSection>
     {
         public Aabb boundBox;
-        public float2 pivotPosition;
 
         public bool Equals(BoundSection target)
         {
-            return boundBox.Equals(target.boundBox) && pivotPosition.Equals(target.pivotPosition);
+            return boundBox.Equals(target.boundBox);
         }
 
         public override bool Equals(object obj)
@@ -21,7 +19,7 @@ namespace Landscape.FoliagePipeline
 
         public override int GetHashCode()
         {
-            return new int2(boundBox.GetHashCode(), pivotPosition.GetHashCode()).GetHashCode();
+            return boundBox.GetHashCode();
         }
     }
 }

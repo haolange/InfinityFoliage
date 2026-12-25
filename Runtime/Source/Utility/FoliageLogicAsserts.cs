@@ -19,6 +19,7 @@ namespace Landscape.FoliagePipeline
             AssertAssetPages();
             AssertGrassScatter();
             AssertGrassRuns();
+            AssertGrassCull();
             AssertGrassLayers();
             AssertCascadeOwnership();
             AssertGrassDensityScale();
@@ -30,7 +31,7 @@ namespace Landscape.FoliagePipeline
             AssertDistanceFade();
             AssertTemporalCatchUp();
             AssertTreeArena();
-            AssertCellTerrain();
+            AssertCellCull();
         }
 
         static void AssertAssetPages()
@@ -310,6 +311,36 @@ namespace Landscape.FoliagePipeline
             ExpectRuns(basePage, counts, layers, layers.Length, "alternating cells must not merge");
         }
 
+        static unsafe void AssertGrassCull()
+        {
+            BoundSection section;
+            section.boundBox = new Aabb(float3.zero, new float3(2f, 1f, 2f));
+            FrustumPlane* planes = stackalloc FrustumPlane[6];
+            for (int i = 0; i < 6; ++i) { planes[i].normalDist = new float4(0f, 1f, 0f, -1f); }
+            var distances = new NativeArray<float>(1, Allocator.TempJob);
+            try
+            {
+                for (int height = 0; height < 2; ++height)
+                {
+                    var cullingJob = new SectionCullingJob();
+                    {
+                        cullingJob.reach = new float3(0f, height, 0f);
+                        cullingJob.planes = planes;
+                        cullingJob.viewOrigin = new float4(4f, 0f, 0f, 1f);
+                        cullingJob.viewDistances = distances;
+                        cullingJob.cullDistance = 10f;
+                        cullingJob.sectionBounds = &section;
+                    }
+                    cullingJob.Schedule(1, 1).Complete();
+                    if (distances[0] != (height == 0 ? float.PositiveInfinity : 3f)) { Fail("a cell whose ground is off screen must stay while its blades reach into view"); }
+                }
+            }
+            finally
+            {
+                distances.Dispose();
+            }
+        }
+
         static void AssertGrassLayers()
         {
             float4 fade = new float4(50f, 20f, 10f, 15f);
@@ -386,7 +417,7 @@ namespace Landscape.FoliagePipeline
         static void AssertTreeOrder()
         {
             if (FoliageLogic.Morton2(1, 0) == FoliageLogic.Morton2(0, 1)) { Fail("Morton2 must distinguish swapped axes"); }
-            if (FoliageLogic.MortonFromLocal(0f, 0f, 16f) >= FoliageLogic.MortonFromLocal(8f, 0f, 16f)) { Fail("Morton along +X must increase"); }
+            if (FoliageLogic.MortonFromLocal(float2.zero) >= FoliageLogic.MortonFromLocal(new float2(0.5f, 0f))) { Fail("Morton along +X must increase"); }
             if (FoliageLogic.VisibilityChunkCount(0) != 0 || FoliageLogic.VisibilityChunkCount(64) != 1 || FoliageLogic.VisibilityChunkCount(65) != 2)
             {
                 Fail("chunk count is ceil(n/64)");
@@ -396,7 +427,7 @@ namespace Landscape.FoliagePipeline
             sector.transforms = new List<InstanceTransform>();
             float2[] points = { new float2(15f, 15f), new float2(1f, 9f), new float2(3f, 1f), new float2(1f, 1f), new float2(9f, 1f), new float2(1f, 3f) };
             for (int i = 0; i < points.Length; ++i) { sector.transforms.Add(TreeAt(new float3(points[i].x, i, points[i].y) + new float3(100f, 0f, 200f))); }
-            int[] cellCounts = sector.SortTransforms(2, 16, new float3(100f, 0f, 200f));
+            int[] cellCounts = sector.SortTransforms(2, new float3(100f, 0f, 200f), new float3(16f, 1f, 16f));
             int[] expected = { 3, 2, 5, 4, 1, 0 };
             if (cellCounts.Length != 4 || cellCounts[0] != 3 || cellCounts[1] != 1 || cellCounts[2] != 1 || cellCounts[3] != 1)
             {
@@ -598,6 +629,18 @@ namespace Landscape.FoliagePipeline
                     Fail("discontinuous temporal views must hard-cut directly to the requested lod");
                 }
             }
+            using (var fixture = new TreeFixture(trees, new int[] { 1 }, TreeLodFadeMode.Temporal))
+            {
+                float4 nothing = new float4(0, 0, 0, -1);
+                fixture.Run(new float3(0, 0, 5), everything);
+                fixture.Run(float3.zero, everything);
+                for (int frame = 0; frame < 3; ++frame) { fixture.Run(float3.zero, nothing); }
+                fixture.Run(float3.zero, everything);
+                if (fixture.ViewTotal(0) != 1 || fixture.Entry(0, 2, LodBucket.Stable, 0) != 0u)
+                {
+                    Fail("a tree that left every view must return at its current lod instead of fading from its old one");
+                }
+            }
         }
 
         static void AssertTreeArena()
@@ -645,24 +688,42 @@ namespace Landscape.FoliagePipeline
             if (new FoliageRenderSettings().castGrassMainShadows) { Fail("grass shadows must default off"); }
         }
 
-        static void AssertCellTerrain()
+        static void AssertCellCull()
         {
+            float3 origin = new float3(0f, 1f, 0f);
+            Aabb farCell = new Aabb(new float3(20.5f, 1.5f, 20.5f), new float3(1f, 1f, 1f));
+            Aabb wideCell = new Aabb(new float3(12f, 1f, 12f), new float3(24f, 2f, 24f));
             float[] ridge = new float[16];
             ridge[5] = 50f;
             ridge[6] = 50f;
             ridge[9] = 50f;
             ridge[10] = 50f;
-            if (CellTerrainFlag(ridge, 4) != FoliageLogic.CellFrustum)
+            if (CellFlag(ridge, 4, farCell, origin, 512f) != FoliageLogic.CellFrustum)
             {
                 Fail("ridge between camera and cell must clear the terrain flag");
             }
-            if (CellTerrainFlag(new float[16], 4) != FoliageLogic.CellVisible)
+            if (CellFlag(new float[16], 4, farCell, origin, 512f) != FoliageLogic.CellVisible)
             {
                 Fail("flat ground must keep a cell sitting on it visible");
             }
+            if (CellFlag(new float[16], 4, wideCell, origin, 5f) != FoliageLogic.CellVisible || CellFlag(new float[16], 4, wideCell, origin - new float3(6f, 0f, 0f), 5f) != 0)
+            {
+                Fail("a cell must be kept while any part of it is within the draw distance");
+            }
+
+            float[] hollow = new float[81];
+            for (int i = 0; i < hollow.Length; ++i) { hollow[i] = 50f; }
+            hollow[10] = 0f;
+            hollow[11] = 0f;
+            hollow[19] = 0f;
+            hollow[20] = 0f;
+            if (CellFlag(hollow, 9, wideCell, new float3(4.5f, 1f, 4.5f), 512f) != FoliageLogic.CellVisible)
+            {
+                Fail("terrain must never occlude the cell the camera stands in");
+            }
         }
 
-        static unsafe byte CellTerrainFlag(float[] heights, in int heightRes)
+        static unsafe byte CellFlag(float[] heights, in int heightRes, in Aabb cell, in float3 viewOrigin, in float maxDistance)
         {
             var cells = new NativeArray<Aabb>(1, Allocator.TempJob);
             var nativeHeights = new NativeArray<float>(heights, Allocator.TempJob);
@@ -671,14 +732,14 @@ namespace Landscape.FoliagePipeline
             {
                 FrustumPlane* planes = stackalloc FrustumPlane[1];
                 planes[0].normalDist = new float4(0, 0, 0, 1);
-                cells[0] = new Aabb(new float3(20.5f, 1.5f, 20.5f), new float3(1f, 1f, 1f));
+                cells[0] = cell;
                 var cellJob = new TreeCullCellsJob();
                 {
                     cellJob.planes = planes;
                     cellJob.planeCount = 1;
-                    cellJob.maxDistance = 512f;
+                    cellJob.maxDistance = maxDistance;
                     cellJob.heightRes = heightRes;
-                    cellJob.viewOrigin = new float3(0f, 1f, 0f);
+                    cellJob.viewOrigin = viewOrigin;
                     cellJob.terrainPos = float3.zero;
                     cellJob.terrainSize = new float3(24f, 50f, 24f);
                     cellJob.cells = cells;

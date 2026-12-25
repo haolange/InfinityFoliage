@@ -219,11 +219,13 @@ float SampleHeight(float2 world)
 uint TerrainOccluded(Aabb box)
 {
     uint occluded = 0u;
-    if (_EnableTerrain != 0 && _HeightRes >= 2)
+    float3 nearCorner = box.center - box.extents;
+    float3 farCorner = box.center + box.extents;
+    // Rays to the corners say nothing about trees between them and a viewer standing in the cell.
+    bool insideCell = all(_ViewOrigin.xz >= nearCorner.xz) && all(_ViewOrigin.xz <= farCorner.xz);
+    if (_EnableTerrain != 0 && _HeightRes >= 2 && !insideCell)
     {
         occluded = 1u;
-        float3 nearCorner = box.center - box.extents;
-        float3 farCorner = box.center + box.extents;
         for (int corner = 0; corner < 5; ++corner)
         {
             float2 target = corner == 4 ? box.center.xz : float2((corner & 1) == 0 ? nearCorner.x : farCorner.x, (corner & 2) == 0 ? nearCorner.z : farCorner.z);
@@ -447,7 +449,8 @@ void CullCells(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)_CellCount) { return; }
     Aabb box = _Cells[id.x];
     uint flags = 0u;
-    if (InsidePlanes(box, 0u, (uint)_PlaneCount) && WithinDistance(box.center + float3(0.0, box.extents.y, 0.0), _MaxDistance * 1.5)) { flags = 1u; }
+    float3 nearest = clamp(_ViewOrigin, box.center - box.extents, box.center + box.extents);
+    if (InsidePlanes(box, 0u, (uint)_PlaneCount) && WithinDistance(nearest, _MaxDistance)) { flags = 1u; }
     if (flags != 0u && TerrainOccluded(box) == 0u) { flags |= 2u; }
     if (flags == 3u && HzbOccluded(box) == 0u) { flags |= 4u; }
     _CellFlags[id.x] = flags;
@@ -494,7 +497,6 @@ void CullInstances(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
     uint instance = chunk.first + lane;
     uint speciesIndex = chunk.speciesCount & 0xffffu;
     TreeSpecies species = _Species[speciesIndex];
-    int stable = _Reset != 0 ? -1 : LodField(_LodState[instance], 8u);
     int hold = -1;
     int now = -1;
     uint weight = 0u;
@@ -509,6 +511,7 @@ void CullInstances(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
             views |= 1u;
         }
     }
+    int stable = _Reset != 0 || views == 0u ? -1 : LodField(_LodState[instance], 8u);
     if (views != 0u)
     {
         int lodCount = (int)species.lodCount;
@@ -640,7 +643,7 @@ void EmitCounts(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex)
         if (_Mode == 0 && fade.commit != 0u)
         {
             int now = LodField(state, 4u);
-            state = PackLodState(now, now, now >= 0 ? now : LodField(state, 8u), (state >> 12) & 31u, state >> 24);
+            state = PackLodState(now, now, now, (state >> 12) & 31u, state >> 24);
             _LodState[chunk.first + lane] = state;
         }
         GatherLane(lane, state, species, fade);

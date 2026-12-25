@@ -298,6 +298,10 @@ namespace Landscape.FoliagePipeline
     [BurstCompile]
     public unsafe struct SectionCullingJob : IJobParallelFor
     {
+        // How far blades stick out of their cell. Distance fading works on pivots, so only the frustum test includes it.
+        [ReadOnly]
+        public float3 reach;
+
         [ReadOnly]
         public float4 viewOrigin;
 
@@ -323,7 +327,7 @@ namespace Landscape.FoliagePipeline
             for (int i = 0; i < 6; ++i)
             {
                 ref FrustumPlane plane = ref planes[i];
-                visible &= math.dot(plane.normalDist.xyz, box.center) + plane.normalDist.w + math.dot(math.abs(plane.normalDist.xyz), box.extents) >= 0f;
+                visible &= math.dot(plane.normalDist.xyz, box.center) + plane.normalDist.w + math.dot(math.abs(plane.normalDist.xyz), box.extents + reach) >= 0f;
             }
             float3 top = box.center + new float3(0f, box.extents.y, 0f);
             visible &= math.distance(viewOrigin.xyz, top) <= cullDistance;
@@ -442,8 +446,8 @@ namespace Landscape.FoliagePipeline
         public void Execute(int cell)
         {
             Aabb box = cells[cell];
-            float3 pivot = box.center + new float3(0, box.extents.y, 0);
-            if (!Geometry.InsidePlanes(box, planes, planeCount) || math.distancesq(viewOrigin, pivot) > Geometry.Squared(maxDistance * 1.5f))
+            float3 nearest = math.clamp(viewOrigin, box.min, box.max);
+            if (!Geometry.InsidePlanes(box, planes, planeCount) || math.distancesq(viewOrigin, nearest) > maxDistance * maxDistance)
             {
                 cellFlags[cell] = 0;
                 return;
@@ -455,6 +459,8 @@ namespace Landscape.FoliagePipeline
         {
             float3 min = box.min;
             float3 max = box.max;
+            // Rays to the corners say nothing about trees between them and a viewer standing in the cell.
+            if (math.all(viewOrigin.xz >= min.xz) && math.all(viewOrigin.xz <= max.xz)) { return false; }
             for (int corner = 0; corner < 5; ++corner)
             {
                 float targetX = corner == 4 ? box.center.x : ((corner & 1) == 0 ? min.x : max.x);
@@ -566,12 +572,12 @@ namespace Landscape.FoliagePipeline
             byte changed = 0;
             for (int i = chunk.first; i < chunk.first + chunk.count; ++i)
             {
-                int stable = reset ? -1 : FoliageLogic.LodStable(lodState[i]);
                 int hold = -1;
                 int now = -1;
                 uint weight = 0;
                 Aabb box = Geometry.CalculateWorldBound(chunkSpecies.bound, elements[i]);
                 uint views = candidates == 0 ? 0u : InstanceViews(box, candidates, instanceCell[i]);
+                int stable = reset || views == 0 ? -1 : FoliageLogic.LodStable(lodState[i]);
                 if (views != 0)
                 {
                     float screen = Geometry.ComputeBoundsScreenRadiusSquared(box, fade.now);

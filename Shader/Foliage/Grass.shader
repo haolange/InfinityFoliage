@@ -56,8 +56,7 @@ Shader "Landscape/Grass"
 			float4 _DarkFadeness, _WindFadeness, _AlphaFadeness;
 		};
 
-		int _TerrainSize;
-		float4 _TerrainPivotScaleY;
+		float4 _TerrainHeightTransform, _TerrainPivotScaleY;
 		Texture2D _AlbedoTexture, _NomralTexture, _TerrainHeightmap;
     	SamplerState sampler_AlbedoTexture, sampler_NomralTexture;
 
@@ -79,7 +78,7 @@ Shader "Landscape/Grass"
 		{
 			worldPos = mul(instance.matrixWorld, vertexOS).xyz;
 			objectPos = float3(instance.matrixWorld[0].w, instance.matrixWorld[1].w, instance.matrixWorld[2].w);
-			float2 sampleUV = (objectPos.xz - _TerrainPivotScaleY.xz) * rcp(_TerrainSize);
+			float2 sampleUV = ((objectPos.xz - _TerrainPivotScaleY.xz) * _TerrainHeightTransform.xy) + _TerrainHeightTransform.zw;
 			float4 sampledHeight = _TerrainHeightmap.SampleLevel(Global_bilinear_clamp_sampler, sampleUV, 0, 0);
 			float height = _TerrainPivotScaleY.y + (UnpackHeightmap(sampledHeight) * (_TerrainPivotScaleY.w * 2));
 			worldPos.y += height;

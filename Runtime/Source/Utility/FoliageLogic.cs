@@ -51,15 +51,10 @@ namespace Landscape.FoliagePipeline
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int CellFromLocal(float localX, float localZ, float sectionSize, int numSection)
+        public static int CellFromLocal(in float2 local, int numSection)
         {
-            int x = (int)Math.Floor(localX / sectionSize);
-            int y = (int)Math.Floor(localZ / sectionSize);
-            if (x < 0) { x = 0; }
-            if (y < 0) { y = 0; }
-            if (x >= numSection) { x = numSection - 1; }
-            if (y >= numSection) { y = numSection - 1; }
-            return CellIndex(x, y, numSection);
+            int2 cell = math.clamp((int2)math.floor(local * numSection), 0, numSection - 1);
+            return CellIndex(cell.x, cell.y, numSection);
         }
 
         // Bit 0 of a cell's layers selects its lasting instances and bit 1 its fading ones. Runs cover exactly those;
@@ -156,7 +151,7 @@ namespace Landscape.FoliagePipeline
         public static uint CommitLodState(in uint state)
         {
             int now = LodNow(state);
-            return PackLodState(now, now, now >= 0 ? now : LodStable(state), LodViews(state), state >> 24);
+            return PackLodState(now, now, now, LodViews(state), state >> 24);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -265,16 +260,10 @@ namespace Landscape.FoliagePipeline
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint MortonFromLocal(float localX, float localZ, float worldSize)
+        public static uint MortonFromLocal(in float2 local)
         {
-            float w = worldSize > 0.0001f ? worldSize : 1f;
-            int qx = (int)((localX / w) * 65535f);
-            int qz = (int)((localZ / w) * 65535f);
-            if (qx < 0) { qx = 0; }
-            if (qz < 0) { qz = 0; }
-            if (qx > 65535) { qx = 65535; }
-            if (qz > 65535) { qz = 65535; }
-            return Morton2((uint)qx, (uint)qz);
+            uint2 quantized = (uint2)(math.saturate(local) * 65535f);
+            return Morton2(quantized.x, quantized.y);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

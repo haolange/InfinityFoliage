@@ -283,6 +283,7 @@ namespace Landscape.FoliagePipeline
             m_Views.Clear();
 #if UNITY_EDITOR
             m_Snapshot = null;
+            m_ActiveCamera = null;
             m_BoundsCamera = null;
 #endif
         }

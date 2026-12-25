@@ -35,17 +35,16 @@ namespace Landscape.FoliagePipeline
 
 #if UNITY_EDITOR
         // Sorts the candidates into runtime order and returns the size of each occupied cell.
-        public int[] SortTransforms(in int numSection, in int sectorSize, in float3 terrainPosition)
+        public int[] SortTransforms(in int numSection, in float3 terrainPosition, in float3 terrainSize)
         {
-            float sectionSize = sectorSize / (float)numSection;
             ulong[] keys = new ulong[transforms.Count];
             InstanceTransform[] sorted = transforms.ToArray();
             for (int i = 0; i < sorted.Length; ++i)
             {
-                float3 local = sorted[i].position - terrainPosition;
-                int cell = FoliageLogic.CellFromLocal(local.x, local.z, sectionSize, numSection);
+                float2 local = (sorted[i].position - terrainPosition).xz / terrainSize.xz;
+                int cell = FoliageLogic.CellFromLocal(local, numSection);
                 uint cellKey = FoliageLogic.Morton2((uint)(cell / numSection), (uint)(cell % numSection));
-                keys[i] = ((ulong)cellKey << 32) | FoliageLogic.MortonFromLocal(local.x, local.z, sectorSize);
+                keys[i] = ((ulong)cellKey << 32) | FoliageLogic.MortonFromLocal(local);
             }
             Array.Sort(keys, sorted);
             transforms = new List<InstanceTransform>(sorted);
