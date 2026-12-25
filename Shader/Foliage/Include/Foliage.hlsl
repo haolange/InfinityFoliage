@@ -37,12 +37,35 @@ TreeInstance LoadTreeInstance(uint instanceId)
     return instance;
 }
 
-struct GrassElement
+struct GrassInstance
 {
-     float4x4 matrix_World;
+    float4x4 matrixWorld;
 };
+
 int _InstanceOffset;
-StructuredBuffer<GrassElement> _GrassElementBuffer;
+float4 _GrassPageTransform; // page corner in xy, size of one position step in zw
+float4 _GrassSizeRange;     // width range in xy, height range in zw
+StructuredBuffer<uint2> _GrassElementBuffer;
+
+// Element: page position in x (16 bits per axis); yaw in bits 0-15 and size in bits 16-30 of y.
+GrassInstance LoadGrassInstance(uint instanceId)
+{
+    uint2 element = _GrassElementBuffer[instanceId + _InstanceOffset];
+    float2 pivot = _GrassPageTransform.xy + (float2(element.x & 0xffffu, element.x >> 16) * _GrassPageTransform.zw);
+    float size = ((element.y >> 16) & 0x7fffu) / 32768.0;
+    float width = lerp(_GrassSizeRange.x, _GrassSizeRange.y, size);
+    float height = lerp(_GrassSizeRange.z, _GrassSizeRange.w, size);
+    float sine, cosine;
+    sincos((element.y & 0xffffu) * (TWO_PI / 65536.0), sine, cosine);
+
+    GrassInstance instance;
+    instance.matrixWorld = float4x4(
+        cosine * width, 0.0, sine * width, pivot.x,
+        0.0, height, 0.0, 0.0,
+        -sine * width, 0.0, cosine * width, pivot.y,
+        0.0, 0.0, 0.0, 1.0);
+    return instance;
+}
 
 float4 _FoliageSHAr, _FoliageSHAg, _FoliageSHAb;
 float4 _FoliageSHBr, _FoliageSHBg, _FoliageSHBb, _FoliageSHC;

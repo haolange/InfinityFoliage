@@ -68,24 +68,14 @@ namespace Landscape.FoliagePipeline
         private bool[] m_DetailResident;
         private int[] m_PageLastUsed;
         private int[] m_PageLastVisible;
-        private List<GrassView> m_Views;
-        private int m_PrunedFrame = -1;
-        private Camera m_CulledCamera;
-        private int m_CulledRender = -1;
+        private byte[] m_VisibleCells;
+        private DrawRun[] m_Runs;
+        private readonly List<GrassDraw> m_Draws = new List<GrassDraw>(128);
+        private int m_PackedRender = -1;
         private float m_DensityScale;
         private float m_DrawDistance;
         private FoliageRenderSettings m_RenderSettings;
         private MaterialPropertyBlock m_PropertyBlock;
-
-        const int ViewRetireFrames = 120;
-
-        class GrassView
-        {
-            public Camera camera;
-            public byte[] visible;
-            public int usedFrame;
-            public int packedRender = -1;
-        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetRenderSettings(FoliageRenderSettings settings)
@@ -153,7 +143,8 @@ namespace Landscape.FoliagePipeline
                 m_PageLastUsed = new int[m_DetailResident.Length];
                 m_PageLastVisible = new int[m_DetailResident.Length];
                 for (int i = 0; i < m_PageLastVisible.Length; ++i) { m_PageLastVisible[i] = -1; }
-                m_Views = new List<GrassView>(4);
+                m_VisibleCells = new byte[boundSector.sections.Length];
+                m_Runs = new DrawRun[boundSector.sections.Length];
                 m_RuntimeReady = true;
                 FoliageResidency.Register(terrain, this);
             }
@@ -180,7 +171,8 @@ namespace Landscape.FoliagePipeline
             {
                 foreach (GrassSector grassSector in grassSectors) { grassSector.Release(); }
             }
-            if (m_Views != null) { m_Views.Clear(); }
+            m_Draws.Clear();
+            m_PackedRender = -1;
             m_RuntimeReady = false;
         }
 
@@ -260,43 +252,13 @@ namespace Landscape.FoliagePipeline
 #endif
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        GrassView GetView(Camera camera)
-        {
-            int frame = Time.frameCount;
-            if (m_PrunedFrame != frame)
-            {
-                m_PrunedFrame = frame;
-                for (int i = m_Views.Count - 1; i >= 0; --i)
-                {
-                    GrassView stale = m_Views[i];
-                    if (stale.camera != null && frame - stale.usedFrame <= ViewRetireFrames) { continue; }
-                    m_Views.RemoveAt(i);
-                }
-            }
-            for (int i = 0; i < m_Views.Count; ++i)
-            {
-                GrassView view = m_Views[i];
-                if (view.camera != camera) { continue; }
-                view.usedFrame = frame;
-                return view;
-            }
-            GrassView created = new GrassView();
-            created.camera = camera;
-            created.visible = new byte[boundSector.sections.Length];
-            created.usedFrame = frame;
-            m_Views.Add(created);
-            return created;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Cull(CommandBuffer cmdBuffer, in FoliageView view, in NativeList<JobHandle> taskHandles)
         {
             if (!m_RuntimeReady || !m_Resident || view.isShadow) { return; }
             taskHandles.Add(boundSector.Cull(ResolveDrawDistance(m_RenderSettings), new float4(view.origin, 1), view.planes));
-            m_CulledCamera = view.camera;
-            m_CulledRender = view.renderId;
         }
 
+        // The runs belong to this camera render only; PreZ, Forward and every cascade draw them unchanged.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Pack(CommandBuffer cmdBuffer, in FoliageView view)
         {
@@ -307,32 +269,35 @@ namespace Landscape.FoliagePipeline
                 m_DensityScale = scale;
                 for (int i = 0; i < grassSectors.Length; ++i) { grassSectors[i].SetDensityScale(scale); }
             }
-            if (m_CulledCamera == view.camera && m_CulledRender == view.renderId)
+            boundSector.visibleMap.CopyTo(m_VisibleCells);
+            m_Draws.Clear();
+            for (int i = 0; i < grassSectors.Length; ++i)
             {
-                GrassView grassView = GetView(view.camera);
-                byte[] visible = grassView.visible;
-                for (int i = 0; i < visible.Length; ++i) { visible[i] = boundSector.visibleMap[i]; }
-                grassView.packedRender = view.renderId;
+                grassSectors[i].CommitPages();
+                grassSectors[i].AppendDraws(m_VisibleCells, m_Runs, m_Draws);
             }
-            for (int i = 0; i < grassSectors.Length; ++i) { grassSectors[i].Pack(); }
+            m_PackedRender = view.renderId;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void Draw(CommandBuffer cmdBuffer, in FoliageView view, in FoliageDrawPass pass)
         {
-            if (!m_RuntimeReady || !m_Resident || grassSectors == null) { return; }
-            GrassView grassView = null;
-            if (m_Views != null)
+            if (m_PackedRender != view.renderId) { return; }
+            if (pass == FoliageDrawPass.Forward) { FoliageAmbientSH.Bind(m_PropertyBlock); }
+            GrassPage page = null;
+            for (int i = 0; i < m_Draws.Count; ++i)
             {
-                for (int i = 0; i < m_Views.Count; ++i)
+                GrassDraw draw = m_Draws[i];
+                int passIndex = draw.page.sector.PassIndex(pass);
+                if (passIndex < 0) { continue; }
+                if (draw.page != page)
                 {
-                    if (m_Views[i].camera == view.camera) { grassView = m_Views[i]; break; }
+                    page = draw.page;
+                    page.Bind(m_PropertyBlock);
                 }
-            }
-            if (grassView == null || grassView.packedRender != view.renderId) { return; }
-            for (int j = 0; j < grassSectors.Length; ++j)
-            {
-                grassSectors[j].Draw(cmdBuffer, m_PropertyBlock, grassView.visible, numSection, pass);
+                m_PropertyBlock.SetInt(GrassShaderID.InstanceOffset, draw.run.start);
+                FoliageMesh grass = page.sector.grass;
+                cmdBuffer.DrawMeshInstancedProcedural(grass.meshes[0], 0, grass.materials[0], passIndex, draw.run.count, m_PropertyBlock);
             }
         }
 

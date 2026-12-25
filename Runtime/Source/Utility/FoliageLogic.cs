@@ -62,53 +62,27 @@ namespace Landscape.FoliagePipeline
             return CellIndex(x, y, numSection);
         }
 
+        // Covers exactly the instances of the page's visible cells. Offsets are packed, so empty cells never split a run.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void PrefixOffsets(int[] counts, int[] offsets)
-        {
-            int running = 0;
-            for (int i = 0; i < counts.Length; ++i)
-            {
-                int count = counts[i];
-                if (count < 0) { count = 0; }
-                offsets[i] = running;
-                running += count;
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int MergeVisibleRuns(int[] offsets, int[] counts, byte[] visible, int numSection, DrawRun[] runs)
+        public static int MergeVisibleRuns(in GrassPageLayout page, int[] offsets, int[] counts, byte[] visibleCells, DrawRun[] runs)
         {
             int runCount = 0;
-            int i = 0;
-            int n = counts.Length;
-            while (i < n)
+            int end = -1;
+            for (int i = 0; i < counts.Length; ++i)
             {
-                while (i < n && !IsRunStart(visible[i], counts[i])) { ++i; }
-                if (i >= n) { break; }
-
-                int first = i;
-                int last = i;
-                int j = i + 1;
-                while (j < n)
+                if (counts[i] == 0) { continue; }
+                int2 cell = page.Cell(i);
+                if (visibleCells[CellIndex(cell.x, cell.y, page.numSection)] == 0) { continue; }
+                if (offsets[i] != end)
                 {
-                    if (numSection > 0 && (j % numSection) == 0) { break; }
-                    if (counts[j] == 0) { ++j; continue; }
-                    if (visible[j] != 0) { last = j; ++j; continue; }
-                    break;
+                    runs[runCount].start = offsets[i];
+                    runs[runCount].count = 0;
+                    ++runCount;
                 }
-
-                runs[runCount].start = offsets[first];
-                runs[runCount].count = (offsets[last] + counts[last]) - offsets[first];
-                ++runCount;
-                i = j;
+                runs[runCount - 1].count += counts[i];
+                end = offsets[i] + counts[i];
             }
             return runCount;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool IsRunStart(byte visible, int count)
-        {
-            return visible != 0 && count > 0;
         }
 
         public const float DistanceFadeSnap = 0.02f;

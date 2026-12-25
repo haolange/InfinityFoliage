@@ -6,6 +6,7 @@ using Unity.Collections;
 using Unity.Mathematics;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using Unity.Collections.LowLevel.Unsafe;
 using static Unity.Mathematics.mathExtent;
 
@@ -59,23 +60,110 @@ namespace Landscape.FoliagePipeline
     }
 #endif
 
+    // The part of a Terrain's density grid one page covers. Texels and cells are [min, max) on the whole Terrain.
+    public struct GrassPageLayout
+    {
+        public int4 texels;
+        public int4 cells;
+        public int resolution;
+        public int numSection;
+        public int grassIndex;
+        public int layer;
+
+        // Page -1 is the base layer. A cell that straddles two detail pages belongs to both.
+        public GrassPageLayout(in int grassIndex, in int pageX, in int pageY, in int resolution, in int numSection)
+        {
+            this.resolution = resolution;
+            this.numSection = numSection;
+            this.grassIndex = grassIndex;
+            layer = pageX < 0 ? 0 : 1;
+            int2 page = new int2(pageX, pageY);
+            int axis = FoliageAssetCodec.PageAxis;
+            texels = pageX < 0 ? new int4(0, 0, resolution, resolution) : new int4(page * resolution / axis, (page + 1) * resolution / axis);
+            cells = pageX < 0 ? new int4(0, 0, numSection, numSection) : new int4(page * numSection / axis, (((page + 1) * numSection) + axis - 1) / axis);
+        }
+
+        public int cellCount { get { return (cells.z - cells.x) * (cells.w - cells.y); } }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int2 Cell(in int index)
+        {
+            int height = cells.w - cells.y;
+            return cells.xy + new int2(index / height, index % height);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int4 CellTexels(in int2 cell)
+        {
+            int cellSize = resolution / numSection;
+            return new int4(math.max(texels.xy, cell * cellSize), math.min(texels.zw, (cell + 1) * cellSize));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int Texel(in int x, in int y)
+        {
+            return ((y - texels.y) * (texels.z - texels.x)) + x - texels.x;
+        }
+    }
+
     [BurstCompile]
-    public unsafe struct GrassPageScatterJob : IJobParallelFor
+    public struct GrassPageCountJob : IJobParallelFor
     {
         [ReadOnly]
-        public int pageX;
+        public GrassPageLayout page;
 
         [ReadOnly]
-        public int pageY;
+        public int scaleQ;
 
         [ReadOnly]
-        public int pageWidth;
+        public NativeArray<byte> density;
+
+        [WriteOnly]
+        public NativeArray<int> counts;
+
+        public void Execute(int index)
+        {
+            int4 texels = page.CellTexels(page.Cell(index));
+            int count = 0;
+            for (int y = texels.y; y < texels.w; ++y)
+            {
+                for (int x = texels.x; x < texels.z; ++x)
+                {
+                    count += FoliageLogic.ScaleGrassCount(density[page.Texel(x, y)], scaleQ, x, y, page.grassIndex, page.layer);
+                }
+            }
+            counts[index] = count;
+        }
+    }
+
+    [BurstCompile]
+    public struct GrassPageOffsetJob : IJob
+    {
+        [ReadOnly]
+        public NativeArray<int> counts;
+
+        [WriteOnly]
+        public NativeArray<int> offsets;
+
+        public void Execute()
+        {
+            int total = 0;
+            for (int i = 0; i < counts.Length; ++i)
+            {
+                offsets[i] = total;
+                total += counts[i];
+            }
+        }
+    }
+
+    [BurstCompile]
+    public struct GrassPageScatterJob : IJobParallelFor
+    {
+        [ReadOnly]
+        public GrassPageLayout page;
 
         [ReadOnly]
-        public int grassIndex;
-
-        [ReadOnly]
-        public int layer;
+        public int scaleQ;
 
         [ReadOnly]
         public float2 pixelSize;
@@ -84,69 +172,37 @@ namespace Landscape.FoliagePipeline
         public float2 terrainOrigin;
 
         [ReadOnly]
-        public int scaleQ;
-
-        [ReadOnly]
-        public float4 widthScale;
-
-        [ReadOnly]
         public NativeArray<byte> density;
-
-        [ReadOnly]
-        public NativeArray<int> cellX;
-
-        [ReadOnly]
-        public NativeArray<int> cellY;
-
-        [ReadOnly]
-        public NativeArray<int> cellWidth;
-
-        [ReadOnly]
-        public NativeArray<int> cellHeight;
 
         [ReadOnly]
         public NativeArray<int> offsets;
 
-        [ReadOnly]
-        public NativeArray<int> counts;
-
         [NativeDisableParallelForRestriction]
-        public NativeArray<GrassElement> packedElements;
+        public NativeArray<GrassElement> elements;
 
-        public void Execute(int sectionIndex)
+        public void Execute(int index)
         {
-            int slotCount = counts[sectionIndex];
-            if (slotCount <= 0) { return; }
+            int2 cell = page.Cell(index);
+            int4 texels = page.CellTexels(cell);
+            int section = FoliageLogic.CellIndex(cell.x, cell.y, page.numSection);
+            float uniqueValue = 1.0f + (randomFloat((float)(section + 1 + (page.grassIndex * 997) + (page.layer * 131))) * 15.0f);
+            float2 pageScale = 1f / (float2)(page.texels.zw - page.texels.xy);
+            int destination = offsets[index];
 
-            int destOffset = offsets[sectionIndex];
-            float uniqueValue = 1.0f + (randomFloat((float)(sectionIndex + 1 + grassIndex * 997 + layer * 131)) * 15.0f);
-
-            int written = 0;
-            GrassElement grassElement;
-            grassElement.matrix_World = float4x4.identity;
-
-            for (int y = cellY[sectionIndex]; y < cellY[sectionIndex] + cellHeight[sectionIndex]; ++y)
+            for (int y = texels.y; y < texels.w; ++y)
             {
-                for (int x = cellX[sectionIndex]; x < cellX[sectionIndex] + cellWidth[sectionIndex]; ++x)
+                for (int x = texels.x; x < texels.z; ++x)
                 {
-                    byte sample = density[(y - pageY) * pageWidth + x - pageX];
-                    int instances = FoliageLogic.ScaleGrassCount(sample, scaleQ, x, y, grassIndex, layer);
-                    float3 position = new float3(terrainOrigin.x + x * pixelSize.x, 0, terrainOrigin.y + y * pixelSize.y);
+                    int instances = FoliageLogic.ScaleGrassCount(density[page.Texel(x, y)], scaleQ, x, y, page.grassIndex, page.layer);
+                    float2 texel = new float2(x - page.texels.x, y - page.texels.y);
+                    float2 position = terrainOrigin + (new float2(x, y) * pixelSize);
                     for (int j = 0; j < instances; ++j)
                     {
                         float multiplier = (j + 1) * uniqueValue;
-                        float2 randomPoint = randomFloat2(new float2(position.x * multiplier, position.z * multiplier));
-                        float3 newPosition = position + new float3(randomPoint.x * pixelSize.x, 0, randomPoint.y * pixelSize.y);
-
-                        float randomRotate = randomFloat(newPosition.x - newPosition.y * multiplier);
-                        float randomScale = randomFloat((newPosition.x + newPosition.z) * multiplier);
-                        float yScale = widthScale.z + ((widthScale.w - widthScale.z) * randomScale);
-                        float xzScale = widthScale.x + ((widthScale.y - widthScale.x) * randomScale);
-                        float3 instanceScale = new float3(xzScale, yScale, xzScale);
-
-                        grassElement.matrix_World = float4x4.TRS(newPosition, quaternion.AxisAngle(new float3(0, 1, 0), math.radians(randomRotate * 360)), instanceScale);
-                        packedElements[destOffset + written] = grassElement;
-                        ++written;
+                        float2 jitter = randomFloat2(position * multiplier);
+                        float2 pivot = position + (jitter * pixelSize);
+                        elements[destination] = new GrassElement((texel + jitter) * pageScale, randomFloat(pivot.x), randomFloat((pivot.x + pivot.y) * multiplier));
+                        ++destination;
                     }
                 }
             }

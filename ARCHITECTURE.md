@@ -142,15 +142,15 @@ detail = density - base
 
 运行中 `detailObjectDensity` 变化只重建已驻留页的 scatter，不改烘焙文件。
 
-每个相机的 `GrassView` 另有 120 帧的缓存淘汰，与页的 12 帧可见优先级是两个计数。
-
 ### 6.4 撒点与绘制
 
-`GrassPageScatterJob` 是 `IJobParallelFor`。它在格内写 XZ、绕 Y 旋转和宽高缩放，矩阵的 Y 为 0。顶点着色器 `GrassInstancePosition` 采样 `_TerrainHeightmap` 得到高度。每页上传一份 `ComputeBuffer`，元素为 `GrassElement`（一个 `float4x4`），绑定 `_GrassElementBuffer`。
+每页有自己的 Job 链：`GrassPageCountJob` 按格计数，`GrassPageOffsetJob` 求前缀，`GrassPageScatterJob` 撒点。`GrassPageLayout` 给出该页覆盖的纹素和格，三个 Job 与绘制只遍历这些格。
+
+`GrassElement` 为 8 字节：页内 XZ 各 16 位、绕 Y 旋转 16 位、尺寸 15 位。`Foliage.hlsl` 的 `LoadGrassInstance` 用每次绘制的 `_GrassPageTransform` 与 `_GrassSizeRange` 还原矩阵。位置向下取整，实例不会离开所属格；512 米基础层的步长约 8 毫米。高度由顶点着色器采样 `_TerrainHeightmap` 得到。每页一份 `ComputeBuffer`，绑定 `_GrassElementBuffer`。
 
 密度缩放使用 `FoliageLogic.ScaleGrassCount`。基础层与细节页使用不同的 layer 参与哈希，避免两条层选出同一批实例。
 
-可见 run 由 `FoliageLogic.MergeVisibleRuns` 生成。一段 run 从可见且计数为正的格开始，沿同一行扩展。计数为 0 的格可以桥接前后实例区间。可见性为 0 且计数为正的格结束当前 run。绘制调用 `DrawMeshInstancedProcedural`，网格和材质取 `meshes[0]`、`materials[0]`，`_InstanceOffset` 为该 run 的起点。
+可见 run 在 `Pack` 时由 `FoliageLogic.MergeVisibleRuns` 生成一次，深度、颜色和各级联直接复用。实例区间首尾相接的可见格合成一段，可以跨行；计数为 0 的格不打断 run，被剔除且有实例的格打断 run。绘制调用 `DrawMeshInstancedProcedural`，网格和材质取 `meshes[0]`、`materials[0]`，`_InstanceOffset` 为该 run 的起点。
 
 Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 

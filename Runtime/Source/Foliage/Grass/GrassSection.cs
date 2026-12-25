@@ -4,29 +4,26 @@ using Unity.Mathematics;
 
 namespace Landscape.FoliagePipeline
 {
-    public struct GrassElement : IEquatable<GrassElement>
+    // position: 16 bits per axis across the page. shape: yaw in bits 0-15, size in bits 16-30.
+    public struct GrassElement
     {
-        public float4x4 matrix_World;
+        public uint position;
+        public uint shape;
 
-        public bool Equals(GrassElement target)
+        // Every argument is a fraction in [0, 1). Positions round down, so an instance never leaves its cell.
+        public GrassElement(in float2 pagePosition, in float yaw, in float size)
         {
-            return matrix_World.Equals(target.matrix_World);
-        }
-
-        public override bool Equals(object target)
-        {
-            return Equals((GrassElement)target);
-        }
-
-        public override int GetHashCode()
-        {
-            return matrix_World.GetHashCode();
+            uint2 steps = math.min((uint2)(pagePosition * 65536f), 65535u);
+            position = steps.x | (steps.y << 16);
+            shape = math.min((uint)(yaw * 65536f), 65535u) | (math.min((uint)(size * 32768f), 32767u) << 16);
         }
     }
 
     internal static class GrassShaderID
     {
         internal static int TerrainSize = Shader.PropertyToID("_TerrainSize");
+        internal static int PageTransform = Shader.PropertyToID("_GrassPageTransform");
+        internal static int SizeRange = Shader.PropertyToID("_GrassSizeRange");
         internal static int InstanceOffset = Shader.PropertyToID("_InstanceOffset");
         internal static int ElementBuffer = Shader.PropertyToID("_GrassElementBuffer");
         internal static int TerrainHeightmap = Shader.PropertyToID("_TerrainHeightmap");

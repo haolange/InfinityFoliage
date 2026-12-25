@@ -16,9 +16,9 @@ namespace Landscape.FoliagePipeline
         {
             if (s_Evaluated) { return; }
             s_Evaluated = true;
-            AssertGrassLayout();
-            AssertGrassRuns();
             AssertAssetPages();
+            AssertGrassScatter();
+            AssertGrassRuns();
             AssertGrassDensityScale();
             AssertResidencyBudget();
             AssertGrassResidencyDemand();
@@ -29,33 +29,6 @@ namespace Landscape.FoliagePipeline
             AssertTemporalCatchUp();
             AssertTreeArena();
             AssertCellTerrain();
-        }
-
-        static void AssertGrassLayout()
-        {
-            int numSection = 16;
-            int expected = numSection * numSection;
-            int[] counts = new int[expected];
-            int[] offsets = new int[expected];
-            for (int i = 0; i < expected; ++i)
-            {
-                counts[i] = 4;
-            }
-            FoliageLogic.PrefixOffsets(counts, offsets);
-            if (offsets[0] != 0 || offsets[1] != 4 || offsets[expected - 1] != 4 * (expected - 1))
-            {
-                Fail("prefix offsets must stay packed by cell index");
-            }
-
-            byte[] emptyBridgeVisible = { 1, 1, 1 };
-            int[] emptyBridgeCounts = { 4, 0, 4 };
-            int[] emptyBridgeOffsets = { 0, 4, 4 };
-            DrawRun[] runs = new DrawRun[3];
-            int runCount = FoliageLogic.MergeVisibleRuns(emptyBridgeOffsets, emptyBridgeCounts, emptyBridgeVisible, 3, runs);
-            if (runCount != 1 || runs[0].start != 0 || runs[0].count != 8)
-            {
-                Fail("count==0 must bridge a 1D run");
-            }
         }
 
         static void AssertAssetPages()
@@ -229,50 +202,120 @@ namespace Landscape.FoliagePipeline
             }
         }
 
+        static void AssertGrassScatter()
+        {
+            const int resolution = 32;
+            const int numSection = 8;
+            byte[] texels = new byte[64];
+            for (int i = 0; i < texels.Length; ++i) { texels[i] = (byte)(i % 5); }
+            var layout = new GrassPageLayout(3, 1, 2, resolution, numSection);
+            float2 pixelSize = new float2(0.5f, 0.25f);
+            float2 origin = new float2(-120f, 40f);
+            if (layout.texels.x != 8 || layout.texels.y != 16 || layout.cells.x != 2 || layout.cells.y != 4 || layout.cellCount != 4 ||
+                new GrassPageLayout(3, -1, -1, resolution, numSection).cellCount != numSection * numSection)
+            {
+                Fail("a grass page must cover its own quarter of the grid and the base layer the whole grid");
+            }
+
+            var density = new NativeArray<byte>(texels, Allocator.TempJob);
+            var counts = new NativeArray<int>(layout.cellCount, Allocator.TempJob);
+            var offsets = new NativeArray<int>(layout.cellCount, Allocator.TempJob);
+            var elements = new NativeArray<GrassElement>(256, Allocator.TempJob);
+            try
+            {
+                var countJob = new GrassPageCountJob();
+                {
+                    countJob.page = layout;
+                    countJob.scaleQ = 65536;
+                    countJob.density = density;
+                    countJob.counts = counts;
+                }
+                var offsetJob = new GrassPageOffsetJob();
+                {
+                    offsetJob.counts = counts;
+                    offsetJob.offsets = offsets;
+                }
+                var scatterJob = new GrassPageScatterJob();
+                {
+                    scatterJob.page = layout;
+                    scatterJob.scaleQ = 65536;
+                    scatterJob.pixelSize = pixelSize;
+                    scatterJob.terrainOrigin = origin;
+                    scatterJob.density = density;
+                    scatterJob.offsets = offsets;
+                    scatterJob.elements = elements;
+                }
+                JobHandle handle = countJob.Schedule(layout.cellCount, 1);
+                scatterJob.Schedule(layout.cellCount, 1, offsetJob.Schedule(handle)).Complete();
+
+                int total = 0;
+                for (int i = 0; i < layout.cellCount; ++i)
+                {
+                    if (offsets[i] != total) { Fail("grass cells must be packed back to back"); }
+                    int4 cell = layout.CellTexels(layout.Cell(i));
+                    for (int j = offsets[i]; j < offsets[i] + counts[i]; ++j)
+                    {
+                        float2 texel = layout.texels.xy + (new float2(elements[j].position & 0xffffu, elements[j].position >> 16) / 65536f * 8f);
+                        if (math.any(texel < cell.xy) || math.any(texel >= cell.zw)) { Fail("a decoded grass instance must stay inside its cell"); }
+                    }
+                    total += counts[i];
+                }
+                int expected = 0;
+                for (int i = 0; i < texels.Length; ++i) { expected += texels[i]; }
+                if (total != expected) { Fail("full density must scatter every baked instance"); }
+            }
+            finally
+            {
+                density.Dispose();
+                counts.Dispose();
+                offsets.Dispose();
+                elements.Dispose();
+            }
+
+            GrassElement element = new GrassElement(new float2(0.25f, 0.999999f), 0.5f, 0.75f);
+            if (element.position != (16384u | (65535u << 16)) || element.shape != (32768u | (24576u << 16)))
+            {
+                Fail("a grass element packs 16-bit positions, 16-bit yaw and 15-bit size");
+            }
+        }
+
+        static void ExpectRuns(in GrassPageLayout page, int[] counts, byte[] visible, in int expectedRuns, string message)
+        {
+            int[] offsets = new int[counts.Length];
+            for (int i = 1; i < counts.Length; ++i) { offsets[i] = offsets[i - 1] + counts[i - 1]; }
+            DrawRun[] runs = new DrawRun[counts.Length];
+            int runCount = FoliageLogic.MergeVisibleRuns(page, offsets, counts, visible, runs);
+            if (runCount != expectedRuns) { Fail(message); }
+            for (int i = 0; i < counts.Length; ++i)
+            {
+                int2 cell = page.Cell(i);
+                bool drawn = false;
+                for (int j = 0; j < runCount; ++j) { drawn |= offsets[i] >= runs[j].start && offsets[i] < runs[j].start + runs[j].count; }
+                if (counts[i] > 0 && drawn != (visible[FoliageLogic.CellIndex(cell.x, cell.y, page.numSection)] != 0)) { Fail("grass runs must cover exactly the visible cells"); }
+            }
+        }
+
         static void AssertGrassRuns()
         {
-            const int numSection = 16;
-            const int n = numSection * numSection;
-            int[] counts = new int[n];
-            int[] offsets = new int[n];
-            byte[] visible = new byte[n];
-            for (int i = 0; i < n; ++i)
+            const int numSection = 8;
+            var basePage = new GrassPageLayout(0, -1, -1, 32, numSection);
+            var detailPage = new GrassPageLayout(0, 1, 2, 32, numSection);
+            int[] counts = new int[numSection * numSection];
+            byte[] visible = new byte[counts.Length];
+            for (int i = 0; i < counts.Length; ++i)
             {
                 counts[i] = 2;
                 visible[i] = 1;
             }
-            FoliageLogic.PrefixOffsets(counts, offsets);
-            DrawRun[] runs = new DrawRun[n];
-            int runCount = FoliageLogic.MergeVisibleRuns(offsets, counts, visible, numSection, runs);
-            if (runCount != numSection)
-            {
-                Fail("16x16 fully visible must emit one run per row, not 1 and not 256");
-            }
-
-            for (int i = 0; i < n; ++i)
-            {
-                visible[i] = (byte)((i % 2) == 0 ? 1 : 0);
-            }
-            runCount = FoliageLogic.MergeVisibleRuns(offsets, counts, visible, numSection, runs);
-            if (runCount != n / 2)
-            {
-                Fail("checkerboard with instances in culled cells must not merge");
-            }
-
-            int[] otherCounts = new int[n];
-            Array.Copy(counts, otherCounts, n);
-            otherCounts[3] = 0;
-            visible[3] = 0;
-            for (int i = 0; i < n; ++i)
-            {
-                if (i != 3) { visible[i] = 1; }
-            }
-            FoliageLogic.PrefixOffsets(otherCounts, offsets);
-            runCount = FoliageLogic.MergeVisibleRuns(offsets, otherCounts, visible, numSection, runs);
-            if (runCount != numSection)
-            {
-                Fail("another species count==0 must not break this species row run");
-            }
+            int[] detailCounts = { 2, 0, 3, 1 };
+            ExpectRuns(basePage, counts, visible, 1, "a fully visible page must be one run");
+            ExpectRuns(detailPage, detailCounts, visible, 1, "an empty cell must bridge a run");
+            visible[FoliageLogic.CellIndex(2, 5, numSection)] = 0;
+            ExpectRuns(detailPage, detailCounts, visible, 1, "an empty hidden cell must bridge a run");
+            visible[FoliageLogic.CellIndex(3, 4, numSection)] = 0;
+            ExpectRuns(detailPage, detailCounts, visible, 2, "a hidden cell with instances must split a run");
+            for (int i = 0; i < counts.Length; ++i) { visible[i] = (byte)(i % 2); }
+            ExpectRuns(basePage, counts, visible, counts.Length / 2, "alternating cells must not merge");
         }
 
         static unsafe void AssertTreeLod()
