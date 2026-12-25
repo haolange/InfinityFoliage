@@ -8,11 +8,6 @@ float4 g_SmoothTime;
 //float4 _Time, _SinTime, _CosTime, unity_DeltaTime;
 sampler2D g_GustNoise;
 
-float pow2( float x )
-{
-    return x*x;
-}
-
 float4 SmoothCurve( float4 x )
 {
     return x * x *( 3.0 - 2.0 * x );
@@ -38,30 +33,6 @@ float4 FastSin( float4 x )
 float3 FixStretching( float3 vertex, float3 original, float3 center )
 {
     return center + normalize(vertex - center) * length(original - center);
-}
-
-float3 RotateAroundAxis( float3 center, float3 original, float3 u, float angle )
-{
-    original -= center;
-    float C = cos(angle);
-    float S = sin(angle);
-    float t = 1 - C;
-    float m00 = t * u.x * u.x + C;
-    float m01 = t * u.x * u.y - S * u.z;
-    float m02 = t * u.x * u.z + S * u.y;
-    float m10 = t * u.x * u.y + S * u.z;
-    float m11 = t * u.y * u.y + C;
-    float m12 = t * u.y * u.z - S * u.x;
-    float m20 = t * u.x * u.z - S * u.y;
-    float m21 = t * u.y * u.z + S * u.x;
-    float m22 = t * u.z * u.z + C;
-    float3x3 finalMatrix = float3x3( m00, m01, m02, m10, m11, m12, m20, m21, m22 );
-    return mul( finalMatrix, original ) + center;
-}
-
-float3 RotateAroundAxisFast( float3 center, float3 original, float3 direction )
-{
-    return original + direction;
 }
 
 struct WindInput
@@ -425,70 +396,4 @@ void Wind(WindInput input, inout float3 positionWS, inout float3 normalWS)
     positionWS = outputWS;
 }
 
-/// <summary>
-/// Returns the bend factor for the tree trunk.
-/// X contains the bend factor for the entire tree, Y for the base.
-/// </summary>
-float2 GetTrunkBendFactor()
-{
-    return _TrunkBendFactor.xy;
-}
-
-float GetTrunkMask( 
-    float3 vertex, float2 uv1, float treeHeight, float bendFactor, float baseBendFactor )
-{
-    #ifdef _BAKED_MESH_DATA
-        float trunkMask = saturate( uv1.x * bendFactor );
-    #else
-        float trunkMask = pow2(saturate( vertex.y / treeHeight )) * bendFactor;
-    #endif
-
-    return saturate( trunkMask + saturate( vertex.y ) * baseBendFactor );
-}
-
-void Wind_Trunk( 
-    float3 vertex,              // The vertex position in object space.
-    float3 vertexWorldPosition, // The vertex position in world space.
-    float3 vertexWithWind,      // The vertex position with wind displacement in world space.
-    float2 uv1,                 // The second UV channel of the vertex. (UV1)
-    float3 objectPivot,         // The object pivot in world space.
-    float3 windDirection,       // The wind direction in world space. (normalized)
-    out float3 vertexOut )
-{
-    // Additional properties. Either global or baked.
-    float2 bendFactor = GetTrunkBendFactor();
-    float trunkMask = GetTrunkMask( vertex, uv1, _PivotOffset, bendFactor.x,  bendFactor.y );
-    float ambientStrength =  GetWindStrength();
-    
-    // Calculate Ambient Wind
-    float4 trunkAmbient = 
-        AmbientFrequency( 
-            objectPivot, 
-            vertexWorldPosition, 
-            windDirection, 
-            0, 
-            0.75 ) + ambientStrength;
-    trunkAmbient *= trunkMask;
-
-    // Calculate Gust
-    float3 trunkGust = 
-        SampleGust( 
-            objectPivot, vertexWorldPosition, windDirection, 0, 0, 7);
-    trunkGust *= trunkMask;
-
-    // Apply
-    float gustFrequency = trunkAmbient.w * length(trunkGust);
-    float baseFrequency1 = trunkAmbient.x;
-    float baseFrequency2 = trunkAmbient.x + trunkAmbient.y;
-    float baseFrequency = 
-        lerp( baseFrequency1, baseFrequency2, (_SinTime.x + 1) * 0.5 * ambientStrength);
-    
-    // TODO: Use the "FixStretching" approach?
-    vertexOut =
-        RotateAroundAxis( 
-            objectPivot, 
-            vertexWithWind, 
-            normalize( cross( float3(0,1,0) , windDirection ) ), 
-            (baseFrequency * 0.75 + gustFrequency) * ambientStrength * 0.0375);
-}
 #endif

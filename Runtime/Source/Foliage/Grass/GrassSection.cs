@@ -8,11 +8,6 @@ namespace Landscape.FoliagePipeline
     {
         public float4x4 matrix_World;
 
-        public GrassElement(in float4x4 matrix_World)
-        {
-            this.matrix_World = matrix_World;
-        }
-
         public bool Equals(GrassElement target)
         {
             return matrix_World.Equals(target.matrix_World);
@@ -35,16 +30,12 @@ namespace Landscape.FoliagePipeline
         internal static int InstanceOffset = Shader.PropertyToID("_InstanceOffset");
         internal static int ElementBuffer = Shader.PropertyToID("_GrassElementBuffer");
         internal static int TerrainHeightmap = Shader.PropertyToID("_TerrainHeightmap");
-        internal static int TerrainNormalmap = Shader.PropertyToID("_TerrainNormalmap");
         internal static int TerrainPivotScaleY = Shader.PropertyToID("_TerrainPivotScaleY");
     }
 
     [Serializable]
     public class GrassSection
     {
-        public int boundIndex;
-        [HideInInspector]
-        public int offset;
         [HideInInspector]
         public int count;
     }

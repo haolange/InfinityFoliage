@@ -69,14 +69,14 @@ namespace Landscape.FoliagePipeline
         }
 
 #if UNITY_EDITOR
-        public void BuildBounds(in int sectorSize, in int sectionSize, in float scaleY, in float3 terrianPosition, Texture2D heightmap)
+        public void BuildBounds(in int sectorSize, in int sectionSize, in float scaleY, in float3 terrainPosition, Texture2D heightmap)
         {
             int sectorSizeHalf = sectorSize / 2;
 
             for (int i = 0; i < sections.Length; ++i)
             {
                 ref BoundSection section = ref sections[i];
-                float2 positionScale = new float2(terrianPosition.x, terrianPosition.z) + new float2(sectorSizeHalf, sectorSizeHalf);
+                float2 positionScale = new float2(terrainPosition.x, terrainPosition.z) + new float2(sectorSizeHalf, sectorSizeHalf);
                 float2 rectUV = new float2((section.pivotPosition.x - positionScale.x) + sectorSizeHalf, (section.pivotPosition.y - positionScale.y) + sectorSizeHalf);
 
                 int reverseScale = sectorSize - sectionSize;

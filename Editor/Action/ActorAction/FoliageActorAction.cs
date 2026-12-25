@@ -121,7 +121,7 @@ namespace Landscape.FoliagePipeline.Editor
                             updateTreeTask.treePrototype = treePrototype;
                             updateTreeTask.treeInstances = terrainData.treeInstances;
                             updateTreeTask.treePrototypes = terrainData.treePrototypes;
-                            updateTreeTask.treeTransfroms = treeSector.transforms;
+                            updateTreeTask.treeTransforms = treeSector.transforms;
                             updateTreeTask.terrainPosition = selectObject.transform.position;
                         }
                         GCHandle taskHandle = GCHandle.Alloc(updateTreeTask);
@@ -234,9 +234,7 @@ namespace Landscape.FoliagePipeline.Editor
 
                     for (int k = 0; k < grassComponent.boundSector.sections.Length; ++k)
                     {
-                        GrassSection grassSection = new GrassSection();
-                        grassSection.boundIndex = k;
-                        grassComponent.grassSectors[index].sections[k] = grassSection;
+                        grassComponent.grassSectors[index].sections[k] = new GrassSection();
                     }
                 }
 
@@ -342,8 +340,6 @@ namespace Landscape.FoliagePipeline.Editor
                     {
                         grassSector.sections[section].count = sectionCounts[section];
                     }
-                    grassSector.BuildPackedOffsets();
-                    grassSector.BuildTightBound(grassComponent.boundSector);
                 }
                 grassComponent.assetKey = grassRequests[i].assetKey;
                 EditorUtility.SetDirty(grassComponent);

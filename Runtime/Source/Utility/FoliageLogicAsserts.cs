@@ -23,7 +23,6 @@ namespace Landscape.FoliagePipeline
             AssertResidencyBudget();
             AssertGrassResidencyDemand();
             AssertTreeLod();
-            AssertTreeDrawCount();
             AssertVisibilityIr();
             AssertShadowJob();
         }
@@ -32,11 +31,6 @@ namespace Landscape.FoliagePipeline
         {
             int numSection = 16;
             int expected = numSection * numSection;
-            if (expected != 256)
-            {
-                Fail("sections.Length must be numSection squared");
-            }
-
             int[] counts = new int[expected];
             int[] offsets = new int[expected];
             for (int i = 0; i < expected; ++i)
@@ -57,11 +51,6 @@ namespace Landscape.FoliagePipeline
             if (runCount != 1 || runs[0].start != 0 || runs[0].count != 8)
             {
                 Fail("count==0 must bridge a 1D run");
-            }
-
-            if (!FoliageLogic.BreaksRun(0, 4) || FoliageLogic.BreaksRun(0, 0) || FoliageLogic.BreaksRun(1, 4))
-            {
-                Fail("only count>0 && visible==0 breaks a run");
             }
         }
 
@@ -144,8 +133,7 @@ namespace Landscape.FoliagePipeline
                 int previous = 0;
                 for (int step = 0; step <= 8; ++step)
                 {
-                    float scale = step / 8f;
-                    int count = FoliageLogic.ScaleGrassCount(density, scale, 7, 3, 2, 1);
+                    int count = FoliageLogic.ScaleGrassCount(density, step * 8192, 7, 3, 2, 1);
                     if (count < previous || count > density) { Fail("grass density count must grow monotonically with quality"); }
                     previous = count;
                 }
@@ -315,31 +303,6 @@ namespace Landscape.FoliagePipeline
                 Fail("orthographic tree LOD screen size must not vary with camera distance");
             }
 
-            if (FoliageLogic.ClassifyLod(0, 2, 0) != (int)LodBucket.None)
-            {
-                Fail("|lod0-lod1|>1 must not keep the old lod");
-            }
-            if (FoliageLogic.ClassifyLod(0, 2, 2) != (int)LodBucket.Stable)
-            {
-                Fail("|lod0-lod1|>1 must hard-cut into lodNow stable");
-            }
-            if (FoliageLogic.ClassifyLod(0, 2, 1) != (int)LodBucket.None)
-            {
-                Fail("|lod0-lod1|>1 must not emit a middle fade bucket");
-            }
-            if (FoliageLogic.ClassifyLod(0, 1, 0) != (int)LodBucket.FadeOut)
-            {
-                Fail("adjacent lod hold must fade out");
-            }
-            if (FoliageLogic.ClassifyLod(0, 1, 1) != (int)LodBucket.FadeIn)
-            {
-                Fail("adjacent lod now must fade in");
-            }
-            if (FoliageLogic.ClassifyLod(1, 1, 1) != (int)LodBucket.Stable)
-            {
-                Fail("equal lods are stable");
-            }
-
             NativeArray<float> screenSizes = new NativeArray<float>(3, Allocator.Temp);
             try
             {
@@ -379,16 +342,6 @@ namespace Landscape.FoliagePipeline
 
             AssertDistanceFade();
             AssertTemporalCatchUp();
-
-            int[] lodNow = { -1, -1, -1, -1 };
-            byte[] visible = { 0, 0, 0, 0 };
-            for (int i = 0; i < visible.Length; ++i)
-            {
-                if (visible[i] == 0 && lodNow[i] != -1)
-                {
-                    Fail("culled instances must keep a lod sentinel");
-                }
-            }
         }
 
         static unsafe void AssertTemporalCatchUp()
@@ -491,71 +444,38 @@ namespace Landscape.FoliagePipeline
 
         static void AssertDistanceFade()
         {
-            float[] thresholds = { 0.60f, 0.30f, 0.10f };
-            ExpectDistance(0.90f, thresholds, 0, -1, -1, 0f, "S=0.90 stays on the fine stable lod");
-            ExpectDistance(0.70f, thresholds, 0, -1, -1, 0f, "S=0.70 snaps to the fine stable lod");
-            float invX = (1f / 0.60f - 1f / 0.65f) / (1f / 0.60f - 1f / 0.70f);
-            float linearX = (0.65f - 0.60f) / (0.70f - 0.60f);
-            ExpectDistance(0.65f, thresholds, -1, 0, 1, invX, "S=0.65 fades with inverse screen coverage");
-            DistanceFade linearProbe = FoliageLogic.ClassifyDistanceThresholds(0.65f, thresholds, 1f, 0.25f, 1, 1);
-            if (math.abs(linearProbe.x - linearX) < 1e-3f)
+            var sizes = new NativeArray<float>(3, Allocator.Temp);
+            try
             {
-                Fail("S=0.65 must not interpolate x linearly in screen coverage");
+                sizes[0] = 1f;
+                sizes[1] = 0.6f;
+                sizes[2] = 0.3f;
+                const float width = 0.25f;
+                float far = FoliageLogic.DistanceLodFarEdge(sizes[1]);
+                float middleFar = FoliageLogic.DistanceLodFarEdge(sizes[2]);
+                if (math.abs(far - 0.09f) > 1e-6f) { Fail("a lod far edge is the next screen-size threshold squared"); }
+                float band = far + (width * (1f - far));
+                float middleBand = middleFar + (width * (far - middleFar));
+                ExpectDistance(0.9f, sizes, 0, 0, -1, -1, 0f, "coverage above the band stays on the fine stable lod");
+                ExpectDistance(band, sizes, 0, 0, -1, -1, 0f, "the band edge stays on the fine stable lod");
+                ExpectDistance(far, sizes, 0, 1, -1, -1, 0f, "the far edge snaps to the next stable lod");
+                float sample = 0.15f;
+                float expected = (math.rsqrt(far) - math.rsqrt(sample)) / (math.rsqrt(far) - math.rsqrt(band));
+                ExpectDistance(sample, sizes, 0, -1, 0, 1, expected, "distance fade interpolates the inverse square root of squared coverage");
+                if (math.abs(expected - ((sample - far) / (band - far))) < 1e-3f)
+                {
+                    Fail("distance fade must not interpolate linearly in squared screen coverage");
+                }
+                float middleSample = 0.03f;
+                float middleX = (math.rsqrt(middleFar) - math.rsqrt(middleSample)) / (math.rsqrt(middleFar) - math.rsqrt(middleBand));
+                ExpectDistance(middleSample, sizes, 1, -1, 1, 2, middleX, "the middle lod fades into the coarse lod");
+                ExpectDistance(0.001f, sizes, 2, 2, -1, -1, 0f, "the last lod stays stable until distance cull");
+                DistanceFade hard = FoliageLogic.ClassifyDistanceLodAt(sample, sizes, width, 0, 0);
+                if (hard.lod != 0 || hard.fadeOutLod >= 0) { Fail("disabled dither stays on the hard lod"); }
             }
-            ExpectDistance(0.60f, thresholds, 1, -1, -1, 0f, "S=0.60 snaps to the next stable lod");
-            ExpectDistance(0.50f, thresholds, 1, -1, -1, 0f, "S=0.50 stays on the middle stable lod");
-            float midFar = 0.30f;
-            float midNear = 0.60f;
-            float midBand = midFar + (0.25f * (midNear - midFar));
-            float midX = (1f / midFar - 1f / 0.34f) / (1f / midFar - 1f / midBand);
-            ExpectDistance(0.34f, thresholds, -1, 1, 2, midX, "S=0.34 fades the middle lod into the coarse lod");
-            ExpectDistance(0.20f, thresholds, 2, -1, -1, 0f, "S=0.20 stays on the last stable lod");
-            DistanceFade culled = FoliageLogic.ClassifyDistanceThresholds(0.05f, thresholds, 1f, 0.25f, 1, 1);
-            if (culled.lod >= 0 || culled.fadeOutLod >= 0)
+            finally
             {
-                Fail("S=0.05 is outside every threshold");
-            }
-            DistanceFade hard = FoliageLogic.ClassifyDistanceThresholds(0.65f, thresholds, 1f, 0.25f, 1, 0);
-            if (hard.lod != 0 || hard.fadeOutLod >= 0)
-            {
-                Fail("disabled dither stays on the hard lod");
-            }
-
-            float far = FoliageLogic.DistanceLodFarEdge(0.3f);
-            if (math.abs(far - (0.15f * 0.15f)) > 1e-6f)
-            {
-                Fail("lod 0 far edge is the next screen-size threshold squared");
-            }
-            float band = far + (0.25f * (1f - far));
-            float sample = 0.1f;
-            DistanceFade produced = FoliageLogic.ClassifyDistanceEdges(sample, 0, 3, far, 1f, 0.25f, 2, 1);
-            float expected = (math.rsqrt(far) - math.rsqrt(sample)) / (math.rsqrt(far) - math.rsqrt(band));
-            float linear = (sample - far) / (band - far);
-            if (produced.fadeOutLod != 0 || produced.fadeInLod != 1 || math.abs(produced.x - expected) > 1e-3f)
-            {
-                Fail("production distance fade uses rsqrt of squared screen coverage");
-            }
-            if (math.abs(produced.x - linear) < 1e-3f)
-            {
-                Fail("production distance fade must not interpolate x linearly in squared screen coverage");
-            }
-            DistanceFade last = FoliageLogic.ClassifyDistanceEdges(0.001f, 2, 3, far, 1f, 0.25f, 2, 1);
-            if (last.lod != 2 || last.fadeOutLod >= 0)
-            {
-                Fail("the last lod stays stable until distance cull");
-            }
-
-            float[] byInstance = { 0.2f, 0.5f, 0.8f };
-            ulong[] masks = { 0x7UL };
-            int[] indices = new int[3];
-            float[] weights = new float[3];
-            int written = FoliageLogic.ExpandMasksWithWeights(masks, 1, 3, byInstance, indices, weights);
-            int[] keptIndex = new int[3];
-            float[] keptWeight = new float[3];
-            int kept = FoliageLogic.FilterCompactPairs(indices, weights, written, 1, keptIndex, keptWeight);
-            if (written != 3 || kept != 2 || keptIndex[0] != 0 || keptWeight[0] != 0.2f || keptIndex[1] != 2 || keptWeight[1] != 0.8f)
-            {
-                Fail("dropping one instance must keep the remaining index and weight pairs aligned");
+                sizes.Dispose();
             }
             AssertDistanceJobChain();
         }
@@ -642,22 +562,12 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        static void ExpectDistance(float screen, float[] thresholds, int lod, int fadeOut, int fadeIn, float x, string message)
+        static void ExpectDistance(float screen, in NativeArray<float> sizes, int rawLod, int lod, int fadeOut, int fadeIn, float x, string message)
         {
-            DistanceFade fade = FoliageLogic.ClassifyDistanceThresholds(screen, thresholds, 1f, 0.25f, 1, 1);
+            DistanceFade fade = FoliageLogic.ClassifyDistanceLodAt(screen, sizes, 0.25f, 1, rawLod);
             if (fade.lod != lod || fade.fadeOutLod != fadeOut || fade.fadeInLod != fadeIn || math.abs(fade.x - x) > 1e-3f)
             {
                 Fail(message);
-            }
-        }
-
-        static void AssertTreeDrawCount()
-        {
-            int eight = FoliageLogic.TreeDrawCount(2, 3, 3, 2);
-            int eighty = FoliageLogic.TreeDrawCount(2, 3, 3, 2);
-            if (eight != eighty || eight != 2 * 3 * 3 * 2)
-            {
-                Fail("tree draw count is types x lod x bucket x submesh, independent of visible cells");
             }
         }
 
@@ -725,59 +635,6 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        static void AssertPrefixCompact()
-        {
-            int[] chunkCounts = { 0, 1, 63, 64, 65, 257, 4097 };
-            for (int sample = 0; sample < chunkCounts.Length; ++sample)
-            {
-                int chunks = chunkCounts[sample];
-                int candidates = chunks == 0 ? 0 : (chunks - 1) * 64 + 7;
-                ulong[] masks = new ulong[chunks];
-                int[] counts = new int[chunks];
-                int[] offsets = new int[chunks];
-                float[] sourceWeights = new float[candidates];
-                for (int i = 0; i < candidates; ++i) { sourceWeights[i] = (i % 97) / 96f; }
-                for (int chunk = 0; chunk < chunks; ++chunk)
-                {
-                    masks[chunk] = chunk % 3 == 0 ? ulong.MaxValue : chunk % 3 == 1 ? 0xAAAAAAAAAAAAAAAAUL : 0UL;
-                    int valid = FoliageLogic.VisibilityChunkSize(chunk, candidates);
-                    ulong keep = valid == 64 ? ulong.MaxValue : (1UL << valid) - 1UL;
-                    counts[chunk] = FoliageLogic.PopCount(masks[chunk] & keep);
-                }
-                FoliageLogic.PrefixOffsets(counts, offsets);
-                int total = chunks == 0 ? 0 : offsets[chunks - 1] + counts[chunks - 1];
-                int[] compact = new int[total + 1];
-                int[] prefixed = new int[total + 1];
-                float[] weights = new float[total + 1];
-                compact[total] = -1;
-                prefixed[total] = -1;
-                weights[total] = -1f;
-                int written = FoliageLogic.ExpandMasksWithWeights(masks, chunks, candidates, sourceWeights, compact, weights);
-                if (written != total) { Fail("prefix total must match clipped mask population"); }
-                int previousEnd = 0;
-                for (int chunk = 0; chunk < chunks; ++chunk)
-                {
-                    if (offsets[chunk] != previousEnd) { Fail("exclusive prefix must support arbitrary chunk lengths"); }
-                    int count = FoliageLogic.ExpandMaskToIndex(chunk * 64,
-                        FoliageLogic.VisibilityChunkSize(chunk, candidates), masks[chunk], prefixed, offsets[chunk]);
-                    if (count != counts[chunk]) { Fail("per-chunk compact must match prefix capacity"); }
-                    previousEnd += count;
-                }
-                for (int i = 0; i < total; ++i)
-                {
-                    if (compact[i] != prefixed[i] || (i > 0 && compact[i - 1] >= compact[i]))
-                    {
-                        Fail("compact indices must retain candidate order across scan block boundaries");
-                    }
-                    if (weights[i] != sourceWeights[compact[i]]) { Fail("compact weights must share the index output slot"); }
-                }
-                if (compact[total] != -1 || prefixed[total] != -1 || weights[total] != -1f)
-                {
-                    Fail("compact must not write beyond its prefix capacity");
-                }
-            }
-        }
-
         static void AssertVisibilityIr()
         {
             if (FoliageLogic.Morton2(1, 0) == FoliageLogic.Morton2(0, 1))
@@ -801,43 +658,9 @@ namespace Landscape.FoliagePipeline
             {
                 Fail("chunk count is ceil(n/64)");
             }
-            if (FoliageLogic.VisibilityChunkSize(1, 70) != 6)
-            {
-                Fail("last chunk size must clip to remaining instances");
-            }
             if (FoliageLogic.PopCount(0) != 0 || FoliageLogic.PopCount(7) != 3 || FoliageLogic.PopCount(ulong.MaxValue) != 64)
             {
                 Fail("PopCount failed");
-            }
-
-            int[] dest = new int[8];
-            int written = FoliageLogic.ExpandMaskToIndex(100, 8, 0x15UL, dest, 0);
-            if (written != 3 || dest[0] != 100 || dest[1] != 102 || dest[2] != 104)
-            {
-                Fail("ExpandMaskToIndex must emit set bits in order");
-            }
-
-            ulong[] masks = { 0xF, 0x3 };
-            written = FoliageLogic.ExpandMasksToIndex(masks, 2, 66, dest);
-            if (written != 6 || dest[4] != 64 || dest[5] != 65)
-            {
-                Fail("ExpandMasksToIndex must walk chunks in candidate order");
-            }
-            masks[1] = ulong.MaxValue;
-            written = FoliageLogic.ExpandMasksToIndex(masks, 2, 66, dest);
-            if (written != 6 || dest[5] != 65)
-            {
-                Fail("tail chunk mask must ignore bits beyond candidate count");
-            }
-
-            AssertPrefixCompact();
-
-            byte[] visible = { 0, 1, 0, 1 };
-            int[] cells = new int[4];
-            int cellCount = FoliageLogic.CollectVisibleCells(visible, cells);
-            if (cellCount != 2 || cells[0] != 1 || cells[1] != 3)
-            {
-                Fail("CollectVisibleCells must skip culled cells");
             }
 
             float[] ridge = new float[16];

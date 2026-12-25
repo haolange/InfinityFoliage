@@ -15,12 +15,7 @@ namespace Landscape.FoliagePipeline
         public FoliageMesh grass;
         public int grassIndex;
         public GrassSection[] sections;
-        [HideInInspector]
-        public Aabb packedBound;
-        [HideInInspector]
-        public bool hasPackedBound;
 
-        public float4 widthScale { get { return m_WidthScale; } }
         internal ulong speciesKey { get { return m_SpeciesKey; } }
 
         private float4 m_WidthScale;
@@ -355,38 +350,6 @@ namespace Landscape.FoliagePipeline
         public GrassSector(in int length)
         {
             sections = new GrassSection[length];
-        }
-
-        public int PackedCount
-        {
-            get
-            {
-                if (sections == null || sections.Length == 0) { return 0; }
-                GrassSection last = sections[sections.Length - 1];
-                return last.offset + last.count;
-            }
-        }
-
-        public void BuildPackedOffsets()
-        {
-            if (sections == null) { return; }
-            int[] counts = new int[sections.Length];
-            int[] offsets = new int[sections.Length];
-            for (int i = 0; i < sections.Length; ++i) { counts[i] = sections[i] != null ? sections[i].count : 0; }
-            FoliageLogic.PrefixOffsets(counts, offsets);
-            for (int i = 0; i < sections.Length; ++i) { sections[i].offset = offsets[i]; }
-        }
-
-        public void BuildTightBound(BoundSector spatial)
-        {
-            hasPackedBound = false;
-            if (sections == null || spatial == null || spatial.sections == null) { return; }
-            for (int i = 0; i < sections.Length; ++i)
-            {
-                if (sections[i] == null || sections[i].count <= 0) { continue; }
-                if (!hasPackedBound) { packedBound = spatial.sections[i].boundBox; hasPackedBound = true; }
-                else { packedBound.Encapsulate(spatial.sections[i].boundBox); }
-            }
         }
 
         public void Init(TerrainData terrainData, string assetKey, in int numSection, in Vector3 terrainPosition)

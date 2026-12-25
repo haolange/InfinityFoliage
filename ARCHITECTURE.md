@@ -160,9 +160,9 @@ Pass 名为 `ForwardLit-Instance`、`FoliageDepth`、`FoliageShadow`。
 
 `TreeComponent` 菜单名为 `HG/Foliage/Tree Component`。`numSection` 默认 16，与草的菜单计算结果互不影响。进入 Play 时记下 `treeDistance` 并把它设为 0，注销时恢复。
 
-`BuildTerrainTree` 按 `treePrototypes` 建立 `TreeSector`，并从 prefab 的 `LODGroup` 读取网格与屏幕过渡。`meshes[i]` 与 `lODInfos[i]` 一一对应；多个 LOD 引用同一网格时仍各占一槽。材质用去重后的列表。LOD0 的 `screenSize` 为 1，其后各档取上一档的 `screenRelativeTransitionHeight`。
+`BuildTerrainTree` 按 `treePrototypes` 建立 `TreeSector`，并从 prefab 的 `LODGroup` 读取网格与屏幕过渡。`meshes[i]` 与 `lodInfos[i]` 一一对应；多个 LOD 引用同一网格时仍各占一槽。材质用去重后的列表。LOD0 的 `screenSize` 为 1，其后各档取上一档的 `screenRelativeTransitionHeight`。
 
-`UpdateTerrainTree` 收集 `treeInstances` 到 `treeTransfroms`，再 Morton 排序并用 `CellFromLocal` 写入格段。资产提交成功后把 `transforms` 置空。该字段标记为 `NonSerialized`。`OnSave` 只在空间格数量变化时重建格。
+`UpdateTerrainTree` 收集 `treeInstances` 到 `treeTransforms`，再 Morton 排序并用 `CellFromLocal` 写入格段。资产提交成功后把 `transforms` 置空。该字段标记为 `NonSerialized`。`OnSave` 只在空间格数量变化时重建格。
 
 ### 7.2 候选与可见性
 

@@ -25,8 +25,8 @@ namespace Landscape.FoliagePipeline
     internal class TreeLodBatch
     {
         public int meshIndex;
-        public int[] sectionIndexs;
-        public int[] materialIndexs;
+        public int[] sectionIndices;
+        public int[] materialIndices;
         public int[] forwardPasses;
         public int[] depthPasses;
         public int[] shadowPasses;
@@ -55,7 +55,7 @@ namespace Landscape.FoliagePipeline
         public void Initialize(TreeLodBatch batch, in int buckets)
         {
             bucketCount = buckets;
-            submeshCount = batch.sectionIndexs.Length;
+            submeshCount = batch.sectionIndices.Length;
             counts = new int[bucketCount];
             indexBuffers = new ComputeBuffer[bucketCount];
             weightBuffers = new ComputeBuffer[bucketCount - 1];
@@ -95,7 +95,7 @@ namespace Landscape.FoliagePipeline
                 batch.argsTemplate = new uint[5 * submeshCount];
                 for (int submesh = 0; submesh < submeshCount; ++submesh)
                 {
-                    int section = batch.sectionIndexs[submesh];
+                    int section = batch.sectionIndices[submesh];
                     batch.argsTemplate[(submesh * 5) + 0] = mesh.GetIndexCount(section);
                     batch.argsTemplate[(submesh * 5) + 2] = mesh.GetIndexStart(section);
                     batch.argsTemplate[(submesh * 5) + 3] = mesh.GetBaseVertex(section);
@@ -447,7 +447,7 @@ namespace Landscape.FoliagePipeline
                 int src = order[i];
                 InstanceTransform transform = transforms[src];
                 float4x4 matrixWorld = float4x4.TRS(transform.position, quaternion.EulerXYZ(transform.rotation), transform.scale);
-                worldBounds[src] = Geometry.CaculateWorldBound(localBound, matrixWorld);
+                worldBounds[src] = Geometry.CalculateWorldBound(localBound, matrixWorld);
                 float3 local = transform.position - terrainPosition;
                 cellOf[src] = FoliageLogic.CellFromLocal(local.x, local.z, sectionWorld, numSection);
                 counts[cellOf[src]]++;
@@ -550,7 +550,7 @@ namespace Landscape.FoliagePipeline
                 InstanceTransform transform = transforms[src];
                 float4x4 matrixWorld = float4x4.TRS(transform.position, quaternion.EulerXYZ(transform.rotation), transform.scale);
                 worldMatrices[src] = matrixWorld;
-                worldBounds[src] = Geometry.CaculateWorldBound(localBound, matrixWorld);
+                worldBounds[src] = Geometry.CalculateWorldBound(localBound, matrixWorld);
                 float3 local = transform.position - terrainPosition;
                 cellOf[src] = FoliageLogic.CellFromLocal(local.x, local.z, sectionWorld, numSection);
                 counts[cellOf[src]]++;
@@ -607,15 +607,15 @@ namespace Landscape.FoliagePipeline
 
         public void BuildRuntimeData()
         {
-            if (m_InstanceCount <= 0 || tree.lODInfos == null) { return; }
-            if (tree.meshes == null || tree.materials == null || tree.meshes.Length != tree.lODInfos.Length || tree.meshes.Length == 0)
+            if (m_InstanceCount <= 0 || tree.lodInfos == null) { return; }
+            if (tree.meshes == null || tree.materials == null || tree.meshes.Length != tree.lodInfos.Length || tree.meshes.Length == 0)
             {
                 throw new InvalidOperationException("Tree LOD mesh layout is invalid. Rebake this Terrain.");
             }
             for (int i = 0; i < tree.meshes.Length; ++i)
             {
                 Mesh mesh = tree.meshes[i];
-                int[] slots = tree.lODInfos[i].materialSlot;
+                int[] slots = tree.lodInfos[i].materialSlot;
                 if (mesh == null || mesh.subMeshCount <= 0 || slots == null || slots.Length < mesh.subMeshCount)
                 {
                     throw new InvalidOperationException("Tree LOD submesh layout is invalid. Rebake this Terrain.");
@@ -631,23 +631,23 @@ namespace Landscape.FoliagePipeline
             }
 
             boundSector.BuildNativeCollection();
-            m_LodScreenSizes = new NativeArray<float>(tree.lODInfos.Length, Allocator.Persistent);
-            m_LodDither = new NativeArray<byte>(tree.lODInfos.Length, Allocator.Persistent);
+            m_LodScreenSizes = new NativeArray<float>(tree.lodInfos.Length, Allocator.Persistent);
+            m_LodDither = new NativeArray<byte>(tree.lodInfos.Length, Allocator.Persistent);
 
-            m_Batches = new List<TreeLodBatch>(tree.lODInfos.Length);
+            m_Batches = new List<TreeLodBatch>(tree.lodInfos.Length);
             m_DitherEnabled = false;
-            for (int i = 0; i < tree.lODInfos.Length; ++i)
+            for (int i = 0; i < tree.lodInfos.Length; ++i)
             {
                 Mesh mesh = tree.meshes[i];
-                ref MeshLodInfo meshLodInfo = ref tree.lODInfos[i];
+                ref MeshLodInfo meshLodInfo = ref tree.lodInfos[i];
                 m_LodScreenSizes[i] = meshLodInfo.screenSize;
                 m_LodDither[i] = 1;
 
                 int submeshCount = mesh.subMeshCount;
                 TreeLodBatch batch = new TreeLodBatch();
                 batch.meshIndex = i;
-                batch.sectionIndexs = new int[submeshCount];
-                batch.materialIndexs = new int[submeshCount];
+                batch.sectionIndices = new int[submeshCount];
+                batch.materialIndices = new int[submeshCount];
                 batch.forwardPasses = new int[submeshCount];
                 batch.depthPasses = new int[submeshCount];
                 batch.shadowPasses = new int[submeshCount];
@@ -655,8 +655,8 @@ namespace Landscape.FoliagePipeline
                 for (int j = 0; j < submeshCount; ++j)
                 {
                     Material material = tree.materials[meshLodInfo.materialSlot[j]];
-                    batch.sectionIndexs[j] = j;
-                    batch.materialIndexs[j] = meshLodInfo.materialSlot[j];
+                    batch.sectionIndices[j] = j;
+                    batch.materialIndices[j] = meshLodInfo.materialSlot[j];
                     batch.forwardPasses[j] = material.FindPass("ForwardLit-Instance");
                     batch.depthPasses[j] = material.FindPass("FoliageDepth");
                     batch.shadowPasses[j] = material.FindPass("FoliageShadow");
@@ -1177,11 +1177,11 @@ namespace Landscape.FoliagePipeline
             if (!gpu && pack.counts[bucket] <= 0) { return; }
             if (weightBuffer != null) { cmdBuffer.EnableShaderKeyword("FOLIAGE_LOD_WEIGHT"); }
             if (fadeState != null) { cmdBuffer.EnableShaderKeyword("FOLIAGE_GPU_TEMPORAL"); }
-            for (int s = 0; s < batch.sectionIndexs.Length; ++s)
+            for (int s = 0; s < batch.sectionIndices.Length; ++s)
             {
                 int passIndex = batch.PassIndex(pass, s, bucket);
                 if (passIndex < 0) { continue; }
-                Material material = tree.materials[batch.materialIndexs[s]];
+                Material material = tree.materials[batch.materialIndices[s]];
                 propertyBlock.Clear();
                 if (pass == FoliageDrawPass.Forward) { FoliageAmbientSH.Bind(propertyBlock); }
                 propertyBlock.SetBuffer(TreeShaderID.IndexBuffer, pack.indexBuffers[bucket]);
@@ -1192,11 +1192,11 @@ namespace Landscape.FoliagePipeline
                 if (fadeState != null) { propertyBlock.SetBuffer(TreeShaderID.FadeStateBuffer, fadeState); }
                 if (gpu)
                 {
-                    cmdBuffer.DrawMeshInstancedIndirect(mesh, batch.sectionIndexs[s], material, passIndex, pack.argsBuffer, pack.ArgsOffset(bucket, s), propertyBlock);
+                    cmdBuffer.DrawMeshInstancedIndirect(mesh, batch.sectionIndices[s], material, passIndex, pack.argsBuffer, pack.ArgsOffset(bucket, s), propertyBlock);
                 }
                 else
                 {
-                    cmdBuffer.DrawMeshInstancedProcedural(mesh, batch.sectionIndexs[s], material, passIndex, pack.counts[bucket], propertyBlock);
+                    cmdBuffer.DrawMeshInstancedProcedural(mesh, batch.sectionIndices[s], material, passIndex, pack.counts[bucket], propertyBlock);
                 }
             }
             if (weightBuffer != null) { cmdBuffer.DisableShaderKeyword("FOLIAGE_LOD_WEIGHT"); }

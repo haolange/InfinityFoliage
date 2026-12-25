@@ -46,8 +46,6 @@ GPU 资源使用 `ComputeBuffer`。实例球谐和法线变换集中在 `Shader/
 
 风子系统保持现有文件版式。`WindSettings` 的 Gust 与 Shiver 序列化别名保留。
 
-已有公开拼写保持不变：`OnRegiste`、`UnRegiste`、`sectionIndexs`、`CaculateBoundRadius`、`CaculateWorldBound`、`treeTransfroms`、`lODInfos`。
-
 几何类型保持 `Aabb`、`FrustumPlane`、`BoundSphere`、`InstanceTransform`、`FoliageMesh`，避免与引擎同名类型冲突。
 
 ## C# 版式

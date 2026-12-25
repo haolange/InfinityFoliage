@@ -1,5 +1,4 @@
 ﻿using System;
-using System.IO;
 #if UNITY_EDITOR
 using UnityEditor;
 #endif
@@ -17,25 +16,11 @@ namespace Landscape.FoliagePipeline
         public float4 normalDist { get { return m_NormalDist; } set { m_NormalDist = value; } }
 
 
-        public FrustumPlane(float3 inNormal, float3 inPoint)
-        {
-            m_NormalDist = new float4(1, 1, 1, 1);
-            m_NormalDist.xyz = math.normalize(inNormal);
-            m_NormalDist.w = -math.dot(m_NormalDist.xyz, inPoint);
-        }
-
         public FrustumPlane(float3 inNormal, float d)
         {
             m_NormalDist = new float4(1, 1, 1, 1);
             m_NormalDist.xyz = math.normalize(inNormal);
             m_NormalDist.w = d;
-        }
-
-        public FrustumPlane(float3 a, float3 b, float3 c)
-        {
-            m_NormalDist = new float4(1, 1, 1, 1);
-            m_NormalDist.xyz = math.normalize(math.cross(b - a, c - a));
-            m_NormalDist.w = -math.dot(m_NormalDist.xyz, a);
         }
 
         public override bool Equals(object other)
@@ -54,8 +39,6 @@ namespace Landscape.FoliagePipeline
         {
             return m_NormalDist.GetHashCode();
         }
-
-        public static implicit operator Plane(FrustumPlane plane) { return new Plane(plane.normalDist.xyz, plane.normalDist.w); }
 
         public static implicit operator FrustumPlane(Plane plane) { return new FrustumPlane(plane.normal, plane.distance); }
     }
@@ -172,102 +155,6 @@ namespace Landscape.FoliagePipeline
 
     public static class HeightmapLoader
     {
-        public static void ImportRaw(string path, int m_Depth, int m_Resolution, bool m_FlipVertically, TerrainData terrainData)
-        {
-            // Read data
-            byte[] data;
-            using (BinaryReader br = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read)))
-            {
-                data = br.ReadBytes(m_Resolution * m_Resolution * (int)m_Depth);
-                br.Close();
-            }
-
-            int heightmapRes = terrainData.heightmapResolution;
-            float[,] heights = new float[heightmapRes, heightmapRes];
-
-            float normalize = 1.0F / (1 << 16);
-            for (int y = 0; y < heightmapRes; ++y)
-            {
-                for (int x = 0; x < heightmapRes; ++x)
-                {
-                    int index = Mathf.Clamp(x, 0, m_Resolution - 1) + Mathf.Clamp(y, 0, m_Resolution - 1) * m_Resolution;
-                    ushort compressedHeight = System.BitConverter.ToUInt16(data, index * 2);
-                    float height = compressedHeight * normalize;
-                    int destY = m_FlipVertically ? heightmapRes - 1 - y : y;
-                    heights[destY, x] = height;
-                }
-            }
-
-            terrainData.SetHeights(0, 0, heights);
-        }
-
-        public static void ExportRaw(string path, int m_Depth, bool m_FlipVertically, TerrainData terrainData)
-        {
-            // Write data
-            int heightmapRes = terrainData.heightmapResolution;
-            float[,] heights = terrainData.GetHeights(0, 0, heightmapRes, heightmapRes);
-            byte[] data = new byte[heightmapRes * heightmapRes * (int)m_Depth];
-
-            float normalize = (1 << 16);
-            for (int y = 0; y < heightmapRes; ++y)
-            {
-                for (int x = 0; x < heightmapRes; ++x)
-                {
-                    int index = x + y * heightmapRes;
-                    int srcY = m_FlipVertically ? heightmapRes - 1 - y : y;
-                    int height = Mathf.RoundToInt(heights[srcY, x] * normalize);
-                    ushort compressedHeight = (ushort)Mathf.Clamp(height, 0, ushort.MaxValue);
-
-                    byte[] byteData = System.BitConverter.GetBytes(compressedHeight);
-                    data[index * 2 + 0] = byteData[0];
-                    data[index * 2 + 1] = byteData[1];
-                }
-            }
-
-            FileStream fs = new FileStream(path, FileMode.Create);
-            fs.Write(data, 0, data.Length);
-            fs.Close();
-        }
-
-        public static void InitTerrainData(int TextureSize, TerrainData DescTerrainData)
-        {
-#if UNITY_EDITOR
-            Undo.RegisterCompleteObjectUndo(DescTerrainData, "InitTerrainData");
-#endif
-            float[,] heights = new float[TextureSize, TextureSize];
-
-            for (int x = 0; x <= TextureSize - 1; ++x)
-            {
-                for (int y = 0; y <= TextureSize - 1; ++y)
-                {
-                    heights[(TextureSize - 1) - x, y] = 0;
-                }
-            }
-
-            DescTerrainData.SetHeights(0, 0, heights);
-        }
-
-        public static void TextureToTerrainData(Texture2D SourceHeightMap, TerrainData DescTerrainData)
-        {
-            Color[] HeightData = SourceHeightMap.GetPixels(0);
-#if UNITY_EDITOR
-            Undo.RegisterCompleteObjectUndo(DescTerrainData, "CopyTextureToTerrainData");
-#endif
-
-            int TextureSize = SourceHeightMap.width;
-            float[,] heights = new float[TextureSize, TextureSize];
-
-            for (int x = 0; x <= TextureSize - 1; ++x)
-            {
-                for (int y = 0; y <= TextureSize - 1; ++y)
-                {
-                    heights[(TextureSize - 1) - x, y] = HeightData[x * TextureSize + y].r;
-                }
-            }
-
-            DescTerrainData.SetHeights(0, 0, heights);
-        }
-
         public static void TerrainDataToTexture(Texture2D SourceHeightMap, TerrainData DescTerrainData)
         {
 #if UNITY_EDITOR
@@ -295,42 +182,16 @@ namespace Landscape.FoliagePipeline
     public static class Geometry
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float CaculateBoundRadius(in Aabb bound)
-        {
-            return math.max(math.max(math.abs(bound.extents.x), math.abs(bound.extents.y)), math.abs(bound.extents.z));
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Aabb CaculateWorldBound(in Aabb bound, in Matrix4x4 matrix)
+        public static Aabb CalculateWorldBound(in Aabb bound, in Matrix4x4 matrix)
         {
             float4 center = matrix * new float4(bound.center.x, bound.center.y, bound.center.z, 1);
             float4 extents = math.abs(matrix.GetColumn(0) * bound.extents.x) + math.abs(matrix.GetColumn(1) * bound.extents.y) + math.abs(matrix.GetColumn(2) * bound.extents.z);
             return new Aabb(center.xyz, extents.xyz * 2);
         }
 
-        public static Aabb CaculateWorldBound(in Aabb bound, in float4x4 matrix)
+        public static Aabb CalculateWorldBound(in Aabb bound, in float4x4 matrix)
         {
-            return CaculateWorldBound(bound, (Matrix4x4)matrix);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool IntersectAABBFrustum(in Aabb bound, FrustumPlane[] plane)
-        {
-            for (int i = 0; i < 6; ++i)
-            {
-                float3 normal = plane[i].normalDist.xyz;
-                float distance = plane[i].normalDist.w;
-
-                float dist = math.dot(normal, bound.center) + distance;
-                float radius = math.dot(bound.extents, math.abs(normal));
-
-                if (dist + radius < 0)
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return CalculateWorldBound(bound, (Matrix4x4)matrix);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -343,12 +204,6 @@ namespace Landscape.FoliagePipeline
         public static float DistSquared(in float3 v1, in float3 v2)
         {
             return Squared(v2.x - v1.x) + Squared(v2.y - v1.y) + Squared(v2.z - v1.z);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float LogX(in float refValue, in float value)
-        {
-            return math.log(value) / math.log(refValue);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -377,15 +232,6 @@ namespace Landscape.FoliagePipeline
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static float ComputeBoundsScreenRadiusSquared(in float sphereRadius, in float3 boundOrigin, in float3 viewOrigin, in Matrix4x4 projMatrix)
-        {
-            float DistSqr = DistSquared(boundOrigin, viewOrigin);
-            float ScreenMultiple = 0.5f * projMatrix.m11 * sphereRadius;
-
-            return (ScreenMultiple * ScreenMultiple) / (projMatrix.m33 > 0.5f ? 1f : math.max(1f, DistSqr));
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float ComputeBoundsScreenRadiusSquared(in float sphereRadius, in float3 boundOrigin, in float3 viewOrigin, in float4x4 projMatrix)
         {
             float DistSqr = DistSquared(boundOrigin, viewOrigin);
@@ -398,37 +244,6 @@ namespace Landscape.FoliagePipeline
         //Debug
         public static Color[] LODColors = new Color[7] { new Color(1, 1, 1, 1), new Color(1, 0, 0, 1), new Color(0, 1, 0, 1), new Color(0, 0, 1, 1), new Color(1, 1, 0, 1), new Color(1, 0, 1, 1), new Color(0, 1, 1, 1) };
 #if UNITY_EDITOR
-        public static void DrawBound(Bounds b)
-        {
-            // bottom
-            var p1 = new Vector3(b.min.x, b.min.y, b.min.z);
-            var p2 = new Vector3(b.max.x, b.min.y, b.min.z);
-            var p3 = new Vector3(b.max.x, b.min.y, b.max.z);
-            var p4 = new Vector3(b.min.x, b.min.y, b.max.z);
-
-            Debug.DrawLine(p1, p2, Color.blue);
-            Debug.DrawLine(p2, p3, Color.red);
-            Debug.DrawLine(p3, p4, Color.yellow);
-            Debug.DrawLine(p4, p1, Color.magenta);
-
-            // top
-            var p5 = new Vector3(b.min.x, b.max.y, b.min.z);
-            var p6 = new Vector3(b.max.x, b.max.y, b.min.z);
-            var p7 = new Vector3(b.max.x, b.max.y, b.max.z);
-            var p8 = new Vector3(b.min.x, b.max.y, b.max.z);
-
-            Debug.DrawLine(p5, p6, Color.blue);
-            Debug.DrawLine(p6, p7, Color.red);
-            Debug.DrawLine(p7, p8, Color.yellow);
-            Debug.DrawLine(p8, p5, Color.magenta);
-
-            // sides
-            Debug.DrawLine(p1, p5, Color.white);
-            Debug.DrawLine(p2, p6, Color.gray);
-            Debug.DrawLine(p3, p7, Color.green);
-            Debug.DrawLine(p4, p8, Color.cyan);
-        }
-
         public static void DrawBound(Bounds b, Color DebugColor)
         {
             // bottom
@@ -458,27 +273,6 @@ namespace Landscape.FoliagePipeline
             Debug.DrawLine(p2, p6, DebugColor);
             Debug.DrawLine(p3, p7, DebugColor);
             Debug.DrawLine(p4, p8, DebugColor);
-        }
-
-        public static void DrawRect(Rect rect, Color color)
-        {
-
-            Vector3[] line = new Vector3[5];
-
-            line[0] = new Vector3(rect.x, rect.y, 0);
-
-            line[1] = new Vector3(rect.x + rect.width, rect.y, 0);
-
-            line[2] = new Vector3(rect.x + rect.width, rect.y + rect.height, 0);
-
-            line[3] = new Vector3(rect.x, rect.y + rect.height, 0);
-
-            line[4] = new Vector3(rect.x, rect.y, 0);
-
-            for (int i = 0; i < line.Length - 1; ++i)
-            {
-                Debug.DrawLine(line[i], line[i + 1], color);
-            }
         }
 #endif
     }

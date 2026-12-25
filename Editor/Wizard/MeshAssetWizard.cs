@@ -9,25 +9,9 @@ namespace Landscape.FoliagePipeline.Editor
 
         public GameObject target;
 
-
-        void OnEnable()
-        {
-
-        }
-
         void OnWizardCreate()
         {
             MeshAsset.BuildMeshAsset(target, meshAsset);
-        }
-
-        void OnWizardOtherButton()
-        {
-
-        }
-
-        void OnWizardUpdate()
-        {
-            
         }
 
         public void SetMeshAsset(MeshAsset meshAsset)

@@ -25,7 +25,7 @@ namespace Landscape.FoliagePipeline
         public TreePrototype treePrototype;
         public TreeInstance[] treeInstances;
         public TreePrototype[] treePrototypes;
-        public List<InstanceTransform> treeTransfroms;
+        public List<InstanceTransform> treeTransforms;
 
         public void Execute()
         {
@@ -40,7 +40,7 @@ namespace Landscape.FoliagePipeline
                     transform.rotation = new float3(0, treeInstance.rotation, 0);
                     transform.position = (treeInstance.position * size) + terrainPosition;
                     transform.scale = new float3(treeInstance.widthScale, treeInstance.heightScale, treeInstance.widthScale);
-                    treeTransfroms.Add(transform);
+                    treeTransforms.Add(transform);
                 }
             }
         }

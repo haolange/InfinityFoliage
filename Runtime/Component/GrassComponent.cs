@@ -87,8 +87,6 @@ namespace Landscape.FoliagePipeline
             public int packedRender = -1;
         }
 
-        internal float drawDistance { get { return m_DrawDistance; } }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetRenderSettings(FoliageRenderSettings settings)
         {
@@ -108,7 +106,7 @@ namespace Landscape.FoliagePipeline
             return overrideMainShadows ? castMainShadowsOverride : settings.castGrassMainShadows;
         }
 
-        protected override void OnRegiste()
+        protected override void OnRegister()
         {
             terrain = GetComponent<Terrain>();
             foliageType = EFoliageType.Grass;
@@ -139,7 +137,6 @@ namespace Landscape.FoliagePipeline
                 boundSector.BuildNativeCollection();
                 m_PropertyBlock = new MaterialPropertyBlock();
                 m_PropertyBlock.SetInt(GrassShaderID.TerrainSize, sectorSize);
-                m_PropertyBlock.SetTexture(GrassShaderID.TerrainNormalmap, terrain.normalmapTexture);
                 m_PropertyBlock.SetTexture(GrassShaderID.TerrainHeightmap, terrainData.heightmapTexture);
                 m_PropertyBlock.SetVector(GrassShaderID.TerrainPivotScaleY, new float4(transform.position, terrainScaleY));
 
@@ -173,7 +170,7 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        protected override void UnRegiste()
+        protected override void OnUnregister()
         {
             if (!m_RuntimeReady) { return; }
             FoliageResidency.Unregister(terrain, this);

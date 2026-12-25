@@ -34,35 +34,24 @@ namespace Landscape.FoliagePipeline
     [Serializable]
     public struct FoliageMesh : IEquatable<FoliageMesh>
     {
-        public bool isCreated;
-        public float numLOD;
         public Bounds boundBox;
-        public int[] numSections;
         public Mesh[] meshes;
         public Material[] materials;
-        public MeshLodInfo[] lODInfos;
+        public MeshLodInfo[] lodInfos;
 
-        public FoliageMesh(Mesh[] meshes, Material[] materials, MeshLodInfo[] lODInfos)
+        public FoliageMesh(Mesh[] meshes, Material[] materials, MeshLodInfo[] lodInfos)
         {
-            this.isCreated = true;
             this.meshes = meshes;
             this.materials = materials;
-            this.lODInfos = lODInfos;
-            this.numLOD = meshes.Length;
+            this.lodInfos = lodInfos;
             Bounds bound = meshes[0].bounds;
             for (int i = 1; i < meshes.Length; ++i) { bound.Encapsulate(meshes[i].bounds); }
             this.boundBox = bound;
-            this.numSections = new int[meshes.Length];
-
-            for (int i = 0; i < numSections.Length; ++i)
-            {
-                this.numSections[i] = meshes[i].subMeshCount;
-            }
         }
 
         public bool Equals(FoliageMesh target)
         {
-            return isCreated.Equals(target.isCreated) && meshes.Equals(target.meshes) && lODInfos.Equals(target.lODInfos) && materials.Equals(target.materials);
+            return meshes.Equals(target.meshes) && lodInfos.Equals(target.lodInfos) && materials.Equals(target.materials);
         }
 
         public override bool Equals(object target)
@@ -72,7 +61,7 @@ namespace Landscape.FoliagePipeline
 
         public override int GetHashCode()
         {
-            return new float4(isCreated ? 0 : 1, meshes.GetHashCode(), lODInfos.GetHashCode(), materials.GetHashCode()).GetHashCode();
+            return new int3(meshes.GetHashCode(), lodInfos.GetHashCode(), materials.GetHashCode()).GetHashCode();
         }
     }
 
@@ -92,7 +81,7 @@ namespace Landscape.FoliagePipeline
         public Material[] materials;
 
         [Header("Culling")]
-        public MeshLodInfo[] lODInfos;
+        public MeshLodInfo[] lodInfos;
 
         [Header("Proxy")]
         [HideInInspector]
@@ -103,7 +92,7 @@ namespace Landscape.FoliagePipeline
         {
             this.meshes = buildMeshes;
             this.materials = buildMaterials;
-            this.lODInfos = buildLodInfos;
+            this.lodInfos = buildLodInfos;
             this.tree = new FoliageMesh(buildMeshes, buildMaterials, buildLodInfos);
         }
 

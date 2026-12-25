@@ -55,11 +55,6 @@ namespace Landscape.FoliagePipeline
             return TerrainPath(assetKey) + "/tree_" + treeIndex;
         }
 
-        public static string ManifestPath(string assetKey)
-        {
-            return TerrainPath(assetKey) + "/index";
-        }
-
         public static byte BaseDensity(in byte density, in int x, in int y, in int grassIndex)
         {
             uint h = (uint)x * 73856093u ^ (uint)y * 19349663u ^ (uint)grassIndex * 83492791u;

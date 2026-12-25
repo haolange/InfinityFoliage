@@ -164,7 +164,7 @@ namespace Landscape.FoliagePipeline
             return heights;
         }
 
-        protected override void OnRegiste()
+        protected override void OnRegister()
         {
             terrain = GetComponent<Terrain>();
             foliageType = EFoliageType.Tree;
@@ -183,7 +183,7 @@ namespace Landscape.FoliagePipeline
             FoliageResidency.Register(terrain, this);
         }
 
-        protected override void UnRegiste()
+        protected override void OnUnregister()
         {
             if (!m_RuntimeReady) { return; }
             FoliageResidency.Unregister(terrain, this);
