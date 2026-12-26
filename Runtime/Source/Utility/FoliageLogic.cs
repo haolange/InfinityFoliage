@@ -63,21 +63,25 @@ namespace Landscape.FoliagePipeline
         {
             int runCount = 0;
             int end = -1;
-            int cellCount = page.cellCount;
-            for (int i = 0; i < counts.Length; ++i)
+            int index = 0;
+            for (int layer = 1; layer <= 2; layer <<= 1)
             {
-                if (counts[i] == 0) { continue; }
-                int layer = i / cellCount;
-                int2 cell = page.Cell(i - (layer * cellCount));
-                if ((cellLayers[CellIndex(cell.x, cell.y, page.numSection)] & (1 << layer)) == 0) { continue; }
-                if (offsets[i] != end)
+                for (int x = page.cells.x; x < page.cells.z; ++x)
                 {
-                    runs[runCount].start = offsets[i];
-                    runs[runCount].count = 0;
-                    ++runCount;
+                    int cell = CellIndex(x, page.cells.y, page.numSection);
+                    for (int y = page.cells.y; y < page.cells.w; ++y, ++cell, ++index)
+                    {
+                        if (counts[index] == 0 || (cellLayers[cell] & layer) == 0) { continue; }
+                        if (offsets[index] != end)
+                        {
+                            runs[runCount].start = offsets[index];
+                            runs[runCount].count = 0;
+                            ++runCount;
+                        }
+                        runs[runCount - 1].count += counts[index];
+                        end = offsets[index] + counts[index];
+                    }
                 }
-                runs[runCount - 1].count += counts[i];
-                end = offsets[i] + counts[i];
             }
             return runCount;
         }
