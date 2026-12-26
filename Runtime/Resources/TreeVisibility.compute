@@ -693,8 +693,11 @@ void AddOffsets(uint3 id : SV_DispatchThreadID)
 void WriteEntry(uint segment, uint view, uint lane, uint count, uint entry)
 {
     uint2 mask = SegmentMask(segment, view);
-    uint below = (1u << (lane & 31u)) - 1u;
-    uint rank = lane < 32u ? countbits(mask.x & below) : countbits(mask.x) + countbits(mask.y & below);
+    // Keep the low-word prefix separate. Folding it into the lane select aliases slots on Metal.
+    uint word = lane < 32u ? mask.x : mask.y;
+    uint below = (0xffffffffu >> (31u - (lane & 31u))) >> 1u;
+    uint rank = countbits(word & below);
+    if (lane >= 32u) { rank += countbits(mask.x); }
     _Arena[_Offsets[count] + rank] = entry;
 }
 
