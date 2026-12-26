@@ -354,7 +354,8 @@ namespace Landscape.FoliagePipeline
             m_Settings = settings;
         }
 
-        private static readonly Func<Light, bool, float> s_SoftShadowQuality = BindSoftShadowQuality();
+        private static readonly PropertyInfo s_PipelineSoftShadowQuality =
+            typeof(UniversalRenderPipelineAsset).GetProperty("softShadowQuality", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly int s_MainShadowTexture = Shader.PropertyToID("_MainLightShadowmapTexture");
         private static readonly int s_WorldToShadow = Shader.PropertyToID("_MainLightWorldToShadow");
         private static readonly int s_ShadowParams = Shader.PropertyToID("_MainLightShadowParams");
@@ -367,11 +368,19 @@ namespace Landscape.FoliagePipeline
         private static readonly int s_ShadowOffset1 = Shader.PropertyToID("_MainLightShadowOffset1");
         private static readonly int s_ShadowmapSize = Shader.PropertyToID("_MainLightShadowmapSize");
 
-        private static Func<Light, bool, float> BindSoftShadowQuality()
+        private static float GetSoftShadowQuality(Light light, bool enabled)
         {
-            MethodInfo method = typeof(ShadowUtils).GetMethod("SoftShadowQualityToShaderProperty", BindingFlags.Static | BindingFlags.NonPublic);
-            if (method == null) { throw new MissingMethodException("URP 17.6 ShadowUtils.SoftShadowQualityToShaderProperty"); }
-            return (Func<Light, bool, float>)Delegate.CreateDelegate(typeof(Func<Light, bool, float>), method);
+            if (!enabled) { return 0f; }
+            if (!light.TryGetComponent(out UniversalAdditionalLightData data)) { return 1f; }
+
+            SoftShadowQuality quality = data.softShadowQuality;
+            if (quality == SoftShadowQuality.UsePipelineSettings)
+            {
+                var asset = UniversalRenderPipeline.asset;
+                quality = asset != null && s_PipelineSoftShadowQuality?.GetValue(asset) is SoftShadowQuality configured
+                    ? configured : SoftShadowQuality.Medium;
+            }
+            return Mathf.Max((int)SoftShadowQuality.Low, (int)quality);
         }
 
         private class PassData
@@ -665,7 +674,7 @@ namespace Landscape.FoliagePipeline
             cmdBuffer.SetGlobalMatrixArray(s_WorldToShadow, matrices);
             bool softShadows = data.light.light.shadows == LightShadows.Soft && data.supportsSoftShadows;
             cmdBuffer.SetGlobalVector(s_ShadowParams, new Vector4(data.light.light.shadowStrength,
-                s_SoftShadowQuality(data.light.light, softShadows), fadeScale, fadeBias));
+                GetSoftShadowQuality(data.light.light, softShadows), fadeScale, fadeBias));
             cmdBuffer.SetGlobalVector(s_CascadeSpheres0, spheres[0]);
             cmdBuffer.SetGlobalVector(s_CascadeSpheres1, spheres[1]);
             cmdBuffer.SetGlobalVector(s_CascadeSpheres2, spheres[2]);
