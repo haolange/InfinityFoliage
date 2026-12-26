@@ -38,7 +38,7 @@ git 分支只在用户明确要求，或当前明确处于 Worktree 模式时创
 
 LOD 淡化只有 `Temporal` 与 `Distance`。时间窗从已提交的 stable 档逐档追赶，视点不连续时硬切。权重写在 Arena entry 内，不写入矩阵或包围盒。阴影共用所属相机的 LOD 状态，并按级联可见位过滤。
 
-`treeOcclusion` 是遮挡的保存值。层次 Z 缓冲只在 GPU 后端生效；关闭或视点不连续时清除有效状态。投影与构建该缓冲时的 `TextureUVOrigin` 一致。
+`treeOcclusion` 是遮挡的保存值。层次 Z 缓冲只在 GPU 后端生效，关闭或视点不连续时清除有效状态。投影与深度纹理的 `TextureUVOrigin` 一致。改动时在静止机位核对开关 HZB 的画面和可见集合。
 
 GPU 资源使用 `ComputeBuffer`。实例球谐和法线变换集中在 `Shader/Foliage/Include/Foliage.hlsl`。`FOLIAGE_LOD_FADE` 只在 Fade 桶绘制期间打开，树干的 Stable 变体不含 `discard`。
 

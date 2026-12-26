@@ -160,8 +160,13 @@ namespace Landscape.FoliagePipeline
                     Prepare(cmdBuffer, data.camera, data.settings, data.foliage);
                     cmdBuffer.SetRenderTarget(data.color, data.depth);
                     RTHandle cameraDepth = data.pass == FoliageDrawPass.Forward && data.cameraDepth.IsValid() ? (RTHandle)data.cameraDepth : null;
-                    bool renderIntoTexture = cameraDepth != null && context.GetTextureUVOrigin(data.cameraDepth) == TextureUVOrigin.BottomLeft;
-                    Matrix4x4 depthViewProj = GL.GetGPUProjectionMatrix(data.cameraProjection, renderIntoTexture) * data.cameraView;
+                    // HZB uses texture rows directly and compares clip W, not device depth.
+                    Matrix4x4 projection = data.cameraProjection;
+                    if (cameraDepth != null && context.GetTextureUVOrigin(data.cameraDepth) == TextureUVOrigin.TopLeft)
+                    {
+                        projection.SetRow(1, -projection.GetRow(1));
+                    }
+                    Matrix4x4 depthViewProj = projection * data.cameraView;
                     Draw(cmdBuffer, data.camera, cameraDepth, depthViewProj, data.settings, data.pass, data.foliage);
                 });
             }
