@@ -242,7 +242,8 @@ namespace Landscape.FoliagePipeline
                     int4 cell = layout.CellTexels(layout.Cell(i % layout.cellCount));
                     for (int j = offsets[i]; j < offsets[i] + counts[i]; ++j)
                     {
-                        float2 texel = layout.texels.xy + (new float2(elements[j].position & 0xffffu, elements[j].position >> 16) / 65536f * 8f);
+                        float2 steps = new float2(elements[j].position & 0xffffu, elements[j].position >> 16);
+                        float2 texel = layout.texels.xy + (steps + 0.5f) / 65536f * 8f;
                         if (math.any(texel < cell.xy) || math.any(texel >= cell.zw)) { Fail("a decoded grass instance must stay inside its cell"); }
                         if ((elements[j].shape >> 31 != 0) != fading) { Fail("a grass instance must carry the layer it is stored in"); }
                     }

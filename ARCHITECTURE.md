@@ -146,7 +146,7 @@ detail = density - base
 
 每页有自己的 Job 链：`GrassPageCountJob` 按格计数，`GrassPageOffsetJob` 求前缀，`GrassPageScatterJob` 撒点。`GrassPageLayout` 给出该页覆盖的纹素和格，三个 Job 与绘制只遍历这些格。
 
-`GrassElement` 为 8 字节：页内 XZ 各 16 位、绕 Y 旋转 16 位、尺寸 15 位、消退层标记 1 位。`Foliage.hlsl` 的 `LoadGrassInstance` 用每次绘制的 `_GrassPageTransform` 与 `_GrassSizeRange` 还原矩阵。位置向下取整，实例不会离开所属格；512 米基础层的步长约 8 毫米。高度由顶点着色器采样 `_TerrainHeightmap` 得到。每页一份 `ComputeBuffer`，绑定 `_GrassElementBuffer`。
+`GrassElement` 为 8 字节，页内 XZ 各 16 位、绕 Y 旋转 16 位、尺寸 15 位、消退层标记 1 位。`Foliage.hlsl` 的 `LoadGrassInstance` 用每次绘制的 `_GrassPageTransform` 与 `_GrassSizeRange` 还原矩阵。位置编码向下取整，页变换的原点内移半个量化步长，解码取区间中心。512 米基础层每轴误差至多约 4 毫米。高度由顶点着色器采样 `_TerrainHeightmap` 得到。每页一份 `ComputeBuffer`，绑定 `_GrassElementBuffer`。
 
 密度缩放使用 `FoliageLogic.ScaleGrassCount`。基础层与细节页使用不同的 layer 参与哈希，避免两条层选出同一批实例。
 

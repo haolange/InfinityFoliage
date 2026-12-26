@@ -44,7 +44,7 @@ struct GrassInstance
 };
 
 int _InstanceOffset;
-float4 _GrassPageTransform; // page corner in xy, size of one position step in zw
+float4 _GrassPageTransform; // center of the first quantization interval in xy, step in zw
 float4 _GrassSizeRange;     // width range in xy, height range in zw
 StructuredBuffer<uint2> _GrassElementBuffer;
 

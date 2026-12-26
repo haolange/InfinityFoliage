@@ -65,7 +65,9 @@ namespace Landscape.FoliagePipeline
             m_Layout = new GrassPageLayout(sector.grassIndex, pageX, pageY, resolution, numSection);
             m_TerrainOrigin = terrainOrigin;
             m_PixelSize = pixelSize;
-            m_PageTransform = new float4(terrainOrigin + (m_Layout.texels.xy * pixelSize), (m_Layout.texels.zw - m_Layout.texels.xy) * pixelSize / 65536f);
+            float2 corner = terrainOrigin + m_Layout.texels.xy * pixelSize;
+            float2 step = (m_Layout.texels.zw - m_Layout.texels.xy) * pixelSize / 65536f;
+            m_PageTransform = new float4(corner + 0.5f * step, step);
             m_Counts = new int[m_Layout.cellCount * 2];
             m_Offsets = new int[m_Counts.Length];
         }
