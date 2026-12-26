@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Collections.Generic;
 using Unity.Jobs;
 using UnityEngine;
 using Unity.Mathematics;
@@ -41,6 +42,7 @@ namespace Landscape.FoliagePipeline
         public bool treePreZ = true;
         public bool castTreeMainShadows = true;
         public bool castGrassMainShadows = false;
+        [Range(1, 4)] public int grassShadowCascades = 2;
         [Min(0f)] public float grassDistanceScale = 1f;
         [Min(0f)] public float treeDistanceScale = 1f;
 
@@ -54,7 +56,7 @@ namespace Landscape.FoliagePipeline
 
         [Header("Residency")]
         [Min(1)] public int residentTerrainBudget = 2;
-        [Min(0)] public int grassDetailPageBudget = 8;
+        [Min(0), Tooltip("GPU memory for all grass instances, in MiB.")] public int grassMemoryBudget = 256;
         [Min(0)] public int pageVisibilityHoldFrames = 12;
     }
 
@@ -85,6 +87,9 @@ namespace Landscape.FoliagePipeline
         internal int renderId;
         internal bool prepared;
         internal Plane[][] shadowPlanes;
+        internal float4x4 shadowSpheres;
+        internal float3 lightDirection;
+        internal readonly List<FoliageComponent> visibleComponents = new List<FoliageComponent>(16);
 
         internal void Initialize()
         {
@@ -96,6 +101,7 @@ namespace Landscape.FoliagePipeline
             renderId = 0;
             prepared = false;
             shadowPlanes = null;
+            visibleComponents.Clear();
         }
     }
 
@@ -151,40 +157,39 @@ namespace Landscape.FoliagePipeline
                 builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
                 {
                     var cmdBuffer = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    Prepare(cmdBuffer, data.camera, data.settings, data.foliage);
                     cmdBuffer.SetRenderTarget(data.color, data.depth);
                     RTHandle cameraDepth = data.pass == FoliageDrawPass.Forward && data.cameraDepth.IsValid() ? (RTHandle)data.cameraDepth : null;
-                    bool renderIntoTexture = cameraDepth != null && context.GetTextureUVOrigin(data.cameraDepth) == TextureUVOrigin.BottomLeft;
-                    Matrix4x4 depthViewProj = GL.GetGPUProjectionMatrix(data.cameraProjection, renderIntoTexture) * data.cameraView;
-                    ExecuteFoliage(cmdBuffer, data.camera, cameraDepth, depthViewProj, data.settings, data.pass, data.foliage, false);
+                    // HZB uses texture rows directly and compares clip W, not device depth.
+                    Matrix4x4 projection = data.cameraProjection;
+                    if (cameraDepth != null && context.GetTextureUVOrigin(data.cameraDepth) == TextureUVOrigin.TopLeft)
+                    {
+                        projection.SetRow(1, -projection.GetRow(1));
+                    }
+                    Matrix4x4 depthViewProj = projection * data.cameraView;
+                    Draw(cmdBuffer, data.camera, cameraDepth, depthViewProj, data.settings, data.pass, data.foliage);
                 });
             }
         }
 
-        internal static void ExecuteFoliage(CommandBuffer cmdBuffer, Camera camera, RTHandle cameraDepth, in Matrix4x4 depthViewProj, FoliageRenderSettings settings, in FoliageDrawPass pass, FoliageCameraData foliage, bool prepareOnly)
+        // Residency, culling and packing for every pass of this camera, run once before any render target is bound.
+        internal static void Prepare(CommandBuffer cmdBuffer, Camera camera, FoliageRenderSettings settings, FoliageCameraData foliage)
         {
-            bool cullAndPack = !foliage.prepared;
-            float3 viewOrigin = camera.transform.position;
-            for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
+            if (foliage.prepared) { return; }
+            foliage.prepared = true;
+            List<FoliageComponent> components = FoliageComponent.FoliageComponents;
+            for (int i = 0; i < components.Count; ++i)
             {
-                FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                if (component is TreeComponent tree) { tree.SetRenderSettings(settings); }
-                else if (component is GrassComponent grass) { grass.SetRenderSettings(settings); }
+                if (components[i] is TreeComponent tree) { tree.SetRenderSettings(settings); }
+                else if (components[i] is GrassComponent grass) { grass.SetRenderSettings(settings); }
             }
-            FoliageResidency.UpdateView(camera, viewOrigin, settings);
+            FoliageResidency.UpdateView(camera, camera.transform.position, settings);
+
             var planes = new NativeArray<FrustumPlane>(6, Allocator.TempJob);
             var shadowPlanes = new NativeArray<FrustumPlane>(4 * TreeVisibilityGpu.MaxPlanes, Allocator.TempJob);
-            int4 shadowCounts = default;
-            if (foliage.shadowPlanes != null)
-            {
-                for (int c = 0; c < foliage.shadowPlanes.Length; ++c)
-                {
-                    shadowCounts[c] = math.min(foliage.shadowPlanes[c].Length, TreeVisibilityGpu.MaxPlanes);
-                    for (int p = 0; p < shadowCounts[c]; ++p) { shadowPlanes[c * TreeVisibilityGpu.MaxPlanes + p] = foliage.shadowPlanes[c][p]; }
-                }
-            }
-            var taskHandles = new NativeList<JobHandle>(256, Allocator.Temp);
-            var sectorsBound = new NativeArray<Aabb>(FoliageComponent.FoliageComponents.Count, Allocator.TempJob);
-            var boundsVisible = new NativeArray<byte>(FoliageComponent.FoliageComponents.Count, Allocator.TempJob);
+            var taskHandles = new NativeList<JobHandle>(components.Count, Allocator.Temp);
+            var sectorsBound = new NativeArray<Aabb>(components.Count, Allocator.TempJob);
+            var boundsVisible = new NativeArray<byte>(components.Count, Allocator.TempJob);
 
             try
             {
@@ -193,29 +198,12 @@ namespace Landscape.FoliagePipeline
                 {
                     planes[i] = cullingParams.cameraProperties.GetCameraCullingPlane(i);
                 }
-
                 FrustumPlane* planesPtr = (FrustumPlane*)planes.GetUnsafePtr();
-                var matrixProj = Geometry.GetLodProjectionMatrix(camera);
-                float near = camera.nearClipPlane;
-                float far = camera.farClipPlane;
-                float invNear = Mathf.Approximately(near, 0f) ? 0f : 1f / near;
-                float invFar = Mathf.Approximately(far, 0f) ? 0f : 1f / far;
-                float zc0 = 1f - far * invNear;
-                float zc1 = far * invNear;
-                Vector4 zParams = new Vector4(zc0, zc1, zc0 * invFar, zc1 * invFar);
-                if (SystemInfo.usesReversedZBuffer)
-                {
-                    zParams.y += zParams.x;
-                    zParams.x = -zParams.x;
-                    zParams.w += zParams.z;
-                    zParams.z = -zParams.z;
-                }
 
                 #region BoxCull
                 for (int i = 0; i < sectorsBound.Length; ++i)
                 {
-                    FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                    sectorsBound[i] = component == null || component.boundSector == null ? default : component.boundSector.bound;
+                    sectorsBound[i] = components[i].boundSector == null ? default : components[i].boundSector.bound;
                 }
 
                 if (sectorsBound.Length < 8)
@@ -239,33 +227,46 @@ namespace Landscape.FoliagePipeline
                     }
                     sectorCullingJob.Schedule(sectorsBound.Length, 8).Complete();
                 }
-                for (int i = 0; i < sectorsBound.Length; ++i)
-                {
-                    FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                    if (component == null || component.boundSector == null) { boundsVisible[i] = 0; }
-                }
                 #endregion
 
                 FoliageView view = default;
                 view.camera = camera;
                 view.cascade = -1;
-                view.origin = viewOrigin;
-                view.lodProjection = matrixProj;
+                view.origin = camera.transform.position;
+                view.lodProjection = Geometry.GetLodProjectionMatrix(camera);
                 view.planes = planesPtr;
                 view.planeCount = planes.Length;
                 view.renderId = foliage.renderId;
                 view.shadowPlanes = (FrustumPlane*)shadowPlanes.GetUnsafeReadOnlyPtr();
-                view.shadowPlaneCounts = shadowCounts;
+                if (foliage.shadowPlanes != null)
+                {
+                    view.shadowCascades = foliage.shadowPlanes.Length;
+                    view.shadowSpheres = foliage.shadowSpheres;
+                    view.lightDirection = foliage.lightDirection;
+                    for (int cascade = 0; cascade < foliage.shadowPlanes.Length; ++cascade)
+                    {
+                        Plane[] source = foliage.shadowPlanes[cascade];
+                        view.shadowPlaneCounts[cascade] = math.min(source.Length, TreeVisibilityGpu.MaxPlanes);
+                        for (int i = 0; i < view.shadowPlaneCounts[cascade]; ++i) { shadowPlanes[(cascade * TreeVisibilityGpu.MaxPlanes) + i] = source[i]; }
+                    }
+                }
+
+                // Off-screen trees can still cast into a cascade, and grass pages stream from this view either way.
+                var prepared = new NativeArray<byte>(components.Count, Allocator.Temp);
+                for (int i = 0; i < components.Count; ++i)
+                {
+                    FoliageComponent component = components[i];
+                    if (component.boundSector == null || !ShouldDraw(component, settings)) { continue; }
+                    if (boundsVisible[i] != 0) { foliage.visibleComponents.Add(component); }
+                    prepared[i] = (byte)(boundsVisible[i] != 0 || foliage.shadowPlanes != null || component.foliageType == EFoliageType.Grass ? 1 : 0);
+                }
 
                 #region Cull
-                if (cullAndPack)
+                using (new ProfilingScope(cmdBuffer, ProfilingSampler.Get(EFoliageSamplerId.FoliageCull)))
                 {
-                    for (int i = 0; i < sectorsBound.Length; ++i)
+                    for (int i = 0; i < components.Count; ++i)
                     {
-                        FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                        if (component == null || component.boundSector == null || !ShouldDraw(component, settings)) { continue; }
-                        if (boundsVisible[i] == 0 && component.foliageType != EFoliageType.Grass && foliage.shadowPlanes == null) { continue; }
-                        component.Cull(cmdBuffer, view, taskHandles);
+                        if (prepared[i] != 0) { components[i].Cull(cmdBuffer, view, taskHandles); }
                     }
                     JobHandle.CompleteAll(taskHandles.AsArray());
                     taskHandles.Clear();
@@ -273,50 +274,15 @@ namespace Landscape.FoliagePipeline
                 #endregion
 
                 #region Pack
-                if (cullAndPack)
+                using (new ProfilingScope(cmdBuffer, ProfilingSampler.Get(EFoliageSamplerId.FoliagePack)))
                 {
-                    for (int i = 0; i < sectorsBound.Length; ++i)
+                    for (int i = 0; i < components.Count; ++i)
                     {
-                        FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                        if (component == null || component.boundSector == null) { continue; }
-                        if (component.foliageType != EFoliageType.Grass && ((boundsVisible[i] == 0 && foliage.shadowPlanes == null) || !ShouldDraw(component, settings))) { continue; }
-                        component.Pack(cmdBuffer, view);
+                        if (prepared[i] != 0) { components[i].Pack(cmdBuffer, view); }
                     }
                 }
                 #endregion
-
-                foliage.prepared = true;
-                #region Draw
-                if (!prepareOnly)
-                {
-                using (new ProfilingScope(cmdBuffer, ProfilingSampler.Get(EFoliageSamplerId.FoliageBatch)))
-                {
-                    for (int i = 0; i < sectorsBound.Length; ++i)
-                    {
-                        if (boundsVisible[i] == 0 || FoliageComponent.FoliageComponents[i] == null || FoliageComponent.FoliageComponents[i].boundSector == null) { continue; }
-                        if (!ShouldDraw(FoliageComponent.FoliageComponents[i], settings)) { continue; }
-                        FoliageComponent.FoliageComponents[i].Draw(cmdBuffer, view, pass);
-    #if UNITY_EDITOR
-                        if (pass == FoliageDrawPass.Forward && FoliageComponent.FoliageComponents[i] is TreeComponent tree)
-                        {
-                            tree.CaptureVisibilitySnapshot(cmdBuffer, camera);
-                        }
-    #endif
-                    }
-                }
-                if (pass == FoliageDrawPass.Forward)
-                {
-                    bool buildHzb = false;
-                    for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
-                    {
-                        TreeComponent tree = FoliageComponent.FoliageComponents[i] as TreeComponent;
-                        if (tree != null && tree.UsesHzb(settings)) { buildHzb = true; break; }
-                    }
-                    if (buildHzb) { TreeHzb.Build(cmdBuffer, camera, cameraDepth, zParams, depthViewProj); }
-                }
-                #endregion
-
-                }
+                prepared.Dispose();
             }
             finally
             {
@@ -329,6 +295,54 @@ namespace Landscape.FoliagePipeline
             }
         }
 
+        static void Draw(CommandBuffer cmdBuffer, Camera camera, RTHandle cameraDepth, in Matrix4x4 depthViewProj, FoliageRenderSettings settings, in FoliageDrawPass pass, FoliageCameraData foliage)
+        {
+            #region Draw
+            FoliageView view = default;
+            view.camera = camera;
+            view.cascade = -1;
+            view.renderId = foliage.renderId;
+            using (new ProfilingScope(cmdBuffer, ProfilingSampler.Get(EFoliageSamplerId.FoliageBatch)))
+            {
+                for (int i = 0; i < foliage.visibleComponents.Count; ++i)
+                {
+                    foliage.visibleComponents[i].Draw(cmdBuffer, view, pass);
+#if UNITY_EDITOR
+                    if (pass == FoliageDrawPass.Forward && foliage.visibleComponents[i] is TreeComponent tree) { tree.CaptureVisibilitySnapshot(cmdBuffer, camera); }
+#endif
+                }
+            }
+            #endregion
+
+            if (pass != FoliageDrawPass.Forward) { return; }
+            for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
+            {
+                if (FoliageComponent.FoliageComponents[i] is TreeComponent tree && tree.UsesHzb(settings))
+                {
+                    TreeHzb.Build(cmdBuffer, camera, cameraDepth, DepthParams(camera), depthViewProj);
+                    return;
+                }
+            }
+        }
+
+        static Vector4 DepthParams(Camera camera)
+        {
+            float near = camera.nearClipPlane;
+            float far = camera.farClipPlane;
+            float invNear = Mathf.Approximately(near, 0f) ? 0f : 1f / near;
+            float invFar = Mathf.Approximately(far, 0f) ? 0f : 1f / far;
+            float zc0 = 1f - far * invNear;
+            float zc1 = far * invNear;
+            Vector4 zParams = new Vector4(zc0, zc1, zc0 * invFar, zc1 * invFar);
+            if (SystemInfo.usesReversedZBuffer)
+            {
+                zParams.y += zParams.x;
+                zParams.x = -zParams.x;
+                zParams.w += zParams.z;
+                zParams.z = -zParams.z;
+            }
+            return zParams;
+        }
 
         private static bool ShouldDraw(FoliageComponent component, FoliageRenderSettings settings)
         {
@@ -336,7 +350,7 @@ namespace Landscape.FoliagePipeline
         }
     }
 
-    internal unsafe class FoliageMainShadowPass : ScriptableRenderPass
+    internal class FoliageMainShadowPass : ScriptableRenderPass
     {
         private readonly FoliageRenderSettings m_Settings;
 
@@ -345,7 +359,8 @@ namespace Landscape.FoliagePipeline
             m_Settings = settings;
         }
 
-        private static readonly Func<Light, bool, float> s_SoftShadowQuality = BindSoftShadowQuality();
+        private static readonly PropertyInfo s_PipelineSoftShadowQuality =
+            typeof(UniversalRenderPipelineAsset).GetProperty("softShadowQuality", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly int s_MainShadowTexture = Shader.PropertyToID("_MainLightShadowmapTexture");
         private static readonly int s_WorldToShadow = Shader.PropertyToID("_MainLightWorldToShadow");
         private static readonly int s_ShadowParams = Shader.PropertyToID("_MainLightShadowParams");
@@ -358,11 +373,19 @@ namespace Landscape.FoliagePipeline
         private static readonly int s_ShadowOffset1 = Shader.PropertyToID("_MainLightShadowOffset1");
         private static readonly int s_ShadowmapSize = Shader.PropertyToID("_MainLightShadowmapSize");
 
-        private static Func<Light, bool, float> BindSoftShadowQuality()
+        private static float GetSoftShadowQuality(Light light, bool enabled)
         {
-            MethodInfo method = typeof(ShadowUtils).GetMethod("SoftShadowQualityToShaderProperty", BindingFlags.Static | BindingFlags.NonPublic);
-            if (method == null) { throw new MissingMethodException("URP 17.6 ShadowUtils.SoftShadowQualityToShaderProperty"); }
-            return (Func<Light, bool, float>)Delegate.CreateDelegate(typeof(Func<Light, bool, float>), method);
+            if (!enabled) { return 0f; }
+            if (!light.TryGetComponent(out UniversalAdditionalLightData data)) { return 1f; }
+
+            SoftShadowQuality quality = data.softShadowQuality;
+            if (quality == SoftShadowQuality.UsePipelineSettings)
+            {
+                var asset = UniversalRenderPipeline.asset;
+                quality = asset != null && s_PipelineSoftShadowQuality?.GetValue(asset) is SoftShadowQuality configured
+                    ? configured : SoftShadowQuality.Medium;
+            }
+            return Mathf.Max((int)SoftShadowQuality.Low, (int)quality);
         }
 
         private class PassData
@@ -372,7 +395,6 @@ namespace Landscape.FoliagePipeline
             internal FoliageCameraData foliage;
             internal TextureHandle shadow;
             internal ShadowSliceData[] slices;
-            internal Plane[][] planes;
             internal Vector4[] biases;
             internal VisibleLight light;
             internal int cascadeCount;
@@ -387,22 +409,9 @@ namespace Landscape.FoliagePipeline
         public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
         {
             if (!Application.isPlaying) { return; }
-            if (!m_Settings.drawTrees && !m_Settings.drawGrass) { return; }
-            bool hasTreeCaster = false;
-            for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
-            {
-                TreeComponent tree = FoliageComponent.FoliageComponents[i] as TreeComponent;
-                if (tree != null && m_Settings.drawTrees && tree.CastMainShadows(m_Settings)) { hasTreeCaster = true; break; }
-            }
-            if (!hasTreeCaster && m_Settings.drawGrass)
-            {
-                for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
-                {
-                    GrassComponent grass = FoliageComponent.FoliageComponents[i] as GrassComponent;
-                    if (grass != null && grass.CastMainShadows(m_Settings)) { hasTreeCaster = true; break; }
-                }
-            }
-            if (!hasTreeCaster) { return; }
+            bool hasCaster = false;
+            for (int i = 0; i < FoliageComponent.FoliageComponents.Count && !hasCaster; ++i) { hasCaster = CastsMainShadows(FoliageComponent.FoliageComponents[i], m_Settings); }
+            if (!hasCaster) { return; }
             var resourceData = frameData.Get<UniversalResourceData>();
             var shadowData = frameData.Get<UniversalShadowData>();
             var lightData = frameData.Get<UniversalLightData>();
@@ -425,6 +434,7 @@ namespace Landscape.FoliagePipeline
             ShadowSliceData[] slices = new ShadowSliceData[cascadeCount];
             Plane[][] planes = new Plane[cascadeCount][];
             Vector4[] biases = new Vector4[cascadeCount];
+            float4x4 spheres = default;
             for (int cascade = 0; cascade < cascadeCount; ++cascade)
             {
                 if (ownsShadowAtlas)
@@ -441,6 +451,7 @@ namespace Landscape.FoliagePipeline
                     planes[cascade] = new Plane[split.cullingPlaneCount];
                     for (int i = 0; i < planes[cascade].Length; ++i) { planes[cascade][i] = split.GetCullingPlane(i); }
                 }
+                spheres[cascade] = slices[cascade].splitData.cullingSphere;
                 biases[cascade] = ShadowUtils.GetShadowBias(ref light, lightIndex, shadowData, slices[cascade].projectionMatrix, resolution);
             }
             TextureHandle shadowTexture = resourceData.mainShadowsTexture;
@@ -458,9 +469,10 @@ namespace Landscape.FoliagePipeline
                 passData.foliage = frameData.GetOrCreate<FoliageCameraData>();
                 passData.foliage.Initialize();
                 passData.foliage.shadowPlanes = planes;
+                passData.foliage.shadowSpheres = spheres;
+                passData.foliage.lightDirection = light.light.transform.forward;
                 passData.shadow = shadowTexture;
                 passData.slices = slices;
-                passData.planes = planes;
                 passData.biases = biases;
                 passData.light = light;
                 passData.cascadeCount = cascadeCount;
@@ -477,15 +489,8 @@ namespace Landscape.FoliagePipeline
                 builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
                 {
                     CommandBuffer cmdBuffer = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    FoliagePass.Prepare(cmdBuffer, data.camera, data.settings, data.foliage);
                     cmdBuffer.SetRenderTarget(data.shadow);
-                    for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
-                    {
-                        FoliageComponent component = FoliageComponent.FoliageComponents[i];
-                        if (component is TreeComponent tree) { tree.SetRenderSettings(data.settings); }
-                        else if (component is GrassComponent grass) { grass.SetRenderSettings(data.settings); }
-                    }
-                    FoliageResidency.UpdateView(data.camera, data.camera.transform.position, data.settings);
-                    FoliagePass.ExecuteFoliage(cmdBuffer, data.camera, null, Matrix4x4.identity, data.settings, FoliageDrawPass.Forward, data.foliage, true);
                     for (int cascade = 0; cascade < data.cascadeCount; ++cascade)
                     {
                         ShadowSliceData slice = data.slices[cascade];
@@ -494,7 +499,7 @@ namespace Landscape.FoliagePipeline
                         cmdBuffer.SetGlobalDepthBias(1f, 2.5f);
                         VisibleLight light = data.light;
                         ShadowUtils.SetupShadowCasterConstantBuffer(cmdBuffer, ref light, data.biases[cascade]);
-                        ExecuteCascade(cmdBuffer, data.camera, cascade, data.planes[cascade], data.settings, data.foliage.renderId);
+                        DrawCascade(cmdBuffer, data.camera, cascade, data.foliage.shadowPlanes[cascade], data.settings, data.foliage.renderId);
                     }
                     if (data.ownsShadowAtlas) { SetupShadowReceiver(cmdBuffer, data); }
                     cmdBuffer.SetGlobalDepthBias(0f, 0f);
@@ -504,69 +509,33 @@ namespace Landscape.FoliagePipeline
             }
         }
 
-        private static unsafe void ExecuteCascade(CommandBuffer cmdBuffer, Camera camera, in int cascade, Plane[] sourcePlanes, FoliageRenderSettings settings, int renderId)
+        private static void DrawCascade(CommandBuffer cmdBuffer, Camera camera, in int cascade, Plane[] planes, FoliageRenderSettings settings, in int renderId)
         {
-            if (camera == null || sourcePlanes == null || sourcePlanes.Length == 0) { return; }
-            int count = math.min(sourcePlanes.Length, TreeVisibilityGpu.MaxPlanes);
-            var planes = new NativeArray<FrustumPlane>(count, Allocator.TempJob);
-            var taskHandles = new NativeList<JobHandle>(64, Allocator.Temp);
-            try
+            FoliageView view = default;
+            view.camera = camera;
+            view.renderId = renderId;
+            view.cascade = cascade;
+            for (int i = 0; i < FoliageComponent.FoliageComponents.Count; ++i)
             {
-                for (int i = 0; i < count; ++i) { planes[i] = sourcePlanes[i]; }
-                FoliageView view = default;
-                view.camera = camera;
-                view.renderId = renderId;
-                view.cascade = cascade;
-                view.origin = camera.transform.position;
-                view.lodProjection = Geometry.GetLodProjectionMatrix(camera);
-                view.planes = (FrustumPlane*)planes.GetUnsafePtr();
-                view.planeCount = count;
-                int componentCount = FoliageComponent.FoliageComponents.Count;
-                for (int i = 0; i < componentCount; ++i)
-                {
-                    TreeComponent tree = FoliageComponent.FoliageComponents[i] as TreeComponent;
-                    if (tree == null || !settings.drawTrees || !tree.CastMainShadows(settings)) { continue; }
-                    if (tree.boundSector != null && !BoxVisible(tree.boundSector.bound, planes)) { continue; }
-                    tree.Cull(cmdBuffer, view, taskHandles);
-                }
-                JobHandle.CompleteAll(taskHandles.AsArray());
-                taskHandles.Clear();
-                for (int i = 0; i < componentCount; ++i)
-                {
-                    TreeComponent tree = FoliageComponent.FoliageComponents[i] as TreeComponent;
-                    if (tree == null || !settings.drawTrees || !tree.CastMainShadows(settings)) { continue; }
-                    if (tree.boundSector != null && !BoxVisible(tree.boundSector.bound, planes)) { continue; }
-                    tree.Pack(cmdBuffer, view);
-                }
-                for (int i = 0; i < componentCount; ++i)
-                {
-                    TreeComponent tree = FoliageComponent.FoliageComponents[i] as TreeComponent;
-                    if (tree == null || !settings.drawTrees || !tree.CastMainShadows(settings)) { continue; }
-                    tree.Draw(cmdBuffer, view, FoliageDrawPass.Shadow);
-                }
-                if (settings.drawGrass)
-                {
-                    for (int i = 0; i < componentCount; ++i)
-                    {
-                        GrassComponent grass = FoliageComponent.FoliageComponents[i] as GrassComponent;
-                        if (grass != null && grass.CastMainShadows(settings)) { grass.Draw(cmdBuffer, view, FoliageDrawPass.Shadow); }
-                    }
-                }
-            }
-            finally
-            {
-                if (planes.IsCreated) { planes.Dispose(); }
-                if (taskHandles.IsCreated) { taskHandles.Dispose(); }
+                FoliageComponent component = FoliageComponent.FoliageComponents[i];
+                if (component.boundSector == null || !CastsMainShadows(component, settings) || !BoxVisible(component.boundSector.bound, planes)) { continue; }
+                component.Draw(cmdBuffer, view, FoliageDrawPass.Shadow);
             }
         }
 
-        private static bool BoxVisible(in Aabb box, NativeArray<FrustumPlane> planes)
+        private static bool CastsMainShadows(FoliageComponent component, FoliageRenderSettings settings)
+        {
+            if (component is TreeComponent tree) { return settings.drawTrees && tree.CastMainShadows(settings); }
+            return component is GrassComponent grass && settings.drawGrass && grass.CastMainShadows(settings);
+        }
+
+        private static bool BoxVisible(in Aabb box, Plane[] planes)
         {
             for (int i = 0; i < planes.Length; ++i)
             {
-                float4 plane = planes[i].normalDist;
-                float distance = math.dot(plane.xyz, box.center) + plane.w;
-                float radius = math.dot(math.abs(plane.xyz), box.extents);
+                FrustumPlane plane = planes[i];
+                float distance = math.dot(plane.normalDist.xyz, box.center) + plane.normalDist.w;
+                float radius = math.dot(math.abs(plane.normalDist.xyz), box.extents);
                 if (distance + radius < 0f) { return false; }
             }
             return true;
@@ -710,7 +679,7 @@ namespace Landscape.FoliagePipeline
             cmdBuffer.SetGlobalMatrixArray(s_WorldToShadow, matrices);
             bool softShadows = data.light.light.shadows == LightShadows.Soft && data.supportsSoftShadows;
             cmdBuffer.SetGlobalVector(s_ShadowParams, new Vector4(data.light.light.shadowStrength,
-                s_SoftShadowQuality(data.light.light, softShadows), fadeScale, fadeBias));
+                GetSoftShadowQuality(data.light.light, softShadows), fadeScale, fadeBias));
             cmdBuffer.SetGlobalVector(s_CascadeSpheres0, spheres[0]);
             cmdBuffer.SetGlobalVector(s_CascadeSpheres1, spheres[1]);
             cmdBuffer.SetGlobalVector(s_CascadeSpheres2, spheres[2]);

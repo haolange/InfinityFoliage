@@ -2,7 +2,161 @@
 
 本文件按日期记录编译、运行和画面验收。系统定义见 [ARCHITECTURE.md](../ARCHITECTURE.md)，使用步骤见 [README.md](../README.md)，修改约束见 [AGENTS.md](../AGENTS.md)。
 
-各日期小节保留当时的观察、范围和未验收项。后文里的接口说明或当次结论，不自动成为当前规格；当前行为以源码和架构说明为准。证据位于 `Docs/Evidence/`。
+各日期小节保留当时的观察、范围和未验收项。后文里的接口说明或当次结论，不自动成为当前规格；当前行为以源码和架构说明为准。结构化记录位于 `Docs/Evidence/`；仓库不保存截图，正文提到的画面只留文字结论。
+
+## 2026-12-26 macOS Metal 本地验收
+
+MacBook Pro，Apple M3 Max，64 GB，macOS 27.2.1，Unity 6000.7.1f1，URP/Core 17.7.0。使用已打开的 LandscapeExample Editor。分支 `claude/determined-noether-kzodad`，基线 `388f96e`，交接点 `f1c8c87`，修复至 `25c6d74`。
+
+### 编译与加载
+
+Unity 使用宿主 Managed DLL 完成脚本编译和重载。最终运行中本包 C#、Burst、Metal Shader 编译错误均为 0。`FoliageLogicAsserts.Evaluate` 无异常，三个 Shader 各 5 个 Pass，ShaderUtil 均报告支持且无错误。12 个计算核均支持。基线与交接点都复现过主光初始化异常和三个 Shader 的 `VertexPositionInputs` 错误。修复并重载后，`MissingMethodException` 和连续的 Blitter 异常均未再出现。宿主另有 `VTPhysicalNormal` 跨原生 Pass 使用 memoryless 资源的日志。
+
+### 运行与画面
+
+已备份场景和生成资产，按 BuildTerrainTree、BuildTerrainGrass 顺序重建并保存 Scene_PBR，删除其旧 index 及 meta。宿主原场景已保存 Soft 主光和 CPU 覆盖，URP 资产为 3 级联。验收在 Play 临时切换后端和级联，退出后核实场景与设置。以下均为 Metal，另列设备限制。
+
+| 项目 | 结论与证据 |
+|---|---|
+| A | 通过。请求 GPU 后实际后端 GPU。软阴影开关与无附加数据、管线设置、低中高质量共 10 组，结果与 URP 17.7 一致。 |
+| B | 通过。Terrain 遮挡开、HZB 关，三个机位 × Temporal 和 Distance × 92 段。Temporal 等待至少 1 秒。可见 3,604 / 1,768 / 2,670，逐段数量、实例顺序、淡化侧和权重差均为 0，非法权重与可见遗漏均为 0。单采样深度开启 HZB 后六次快照均为子集，Distance 剩 2,764 / 1,515 / 2,303。冻结时间并隐藏草，三机位 CPU、GPU、GPU+HZB 的 RGB 逐像素相同。转开 175° 再转回，首帧至第三帧均无可见缺树。 |
+| C | 通过。四级联，CPU/GPU × 两种模式各 75 帧，每帧 0.35 m，含中途转向和转回。逐帧核对颜色和四级联的候选、成对权重与投射，错误 0，画外投射非零。停下及瞬移时 Temporal 过渡对均归零，Distance 直接使用新位置的权重。双相机同帧分别可见 3,604 / 441，两个 renderId 各自匹配 packedRender。 |
+| D | 通过。逐种、逐页比对 71,829 株，XZ 最大误差 5.53 mm，64 m 内 10,363 株最大 5.36 mm。参考机位两版 Forward 均为 9,695 株。行走和转向抽帧未见整格跳变。 |
+| E | 通过。60° / 15° × 1 / 2 / 4 级联，混合与纯草各 6 组。纯草关闭内置 Terrain 树草和其余投射体，确认进入自建图路径。60° 四级依次 1,130 / 3,732 / 9,695 / 8,565 株，15° 为 1,130 / 4,738 / 9,695 / 9,695。前 N 级连续，超出 N 的列表为空。 |
+| F | 通过。16 株/㎡ 场景在 256 / 64 / 8 / 0 MiB 下的峰值分别为 11,534,296 / 11,534,296 / 8,388,568 / 4,194,256 B。0 预算仅基础层，细节页 0。走动、瞬移、密度 1→0.45→1 各 120 帧，最高帧间隔 17.66 ms。实景每档另做 5 轮启停，停用后 0 B，切场景、退出 Play 无 Native 或 ComputeBuffer 泄漏日志。实景截图与启停混测曾出现长帧，独立密度复测未复现。 |
+| G | 通过。Frame Debugger 实景 1,160 个事件，树计算在 1–11，接着 12–648 为连续绘制。开启 HZB 后增加帧尾 2 次计算。计数器确认绑定阴影图前已完成全部 11 次，10 万、100 万树为 13 次，符合 7 + 2L。 |
+| H | 骁龙 8 Gen 1 顶点对照未验收：无设备。 |
+| I | 六个场景完成。各阶段至少 128 个有效样本。10 万树的 GPU 活跃时间均值上升，分项见下。 |
+
+Windows DX12、Windows Vulkan、骁龙 8 Gen 1 Android Vulkan 均未验收：无设备。三平台需复验 A、B，并补各自适用项。
+
+### 性能
+
+固定机位 (406.5, 16.4, 229.5)，Euler (0, 309.37, 0)，1566×881，4× MSAA，树距离 512 m，阴影 128 m、4 级联，草影设置按各版执行，改后为默认前 2 级。树用 Terrain 遮挡、GPU Temporal，关闭 HZB 和快照。合成场景复用 512 m Terrain，树用 15 种、种子 7821，草用 7 种、分辨率 512。基线临时套用与正式修复相同的主光及 Shader 入口适配才能在本机运行，采后撤销。
+
+表内时间为均值 / P95，单位 ms。CPU 为主线程录制区间，Batch 合并 PreZ 与 Forward。基线逐级联的额外 Cull、Pack 计入阴影列。总计逐帧相加，P95 取排序后第 ⌈0.95N⌉ 个样本。
+
+| 场景 | 版本 | 帧 | Cull | Pack | Batch | 主光 | CPU 合计 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 实景 | 前 | 130 | 0.118/0.130 | 0.100/0.112 | 0.288/0.306 | 1.175/1.245 | 1.681/1.762 |
+| 实景 | 后 | 200 | 0.045/0.061 | 0.085/0.105 | 0.119/0.160 | 0.157/0.206 | 0.406/0.519 |
+| 1 万树 | 前 | 130 | 0.104/0.128 | 0.101/0.118 | 0.248/0.281 | 0.983/1.102 | 1.436/1.608 |
+| 1 万树 | 后 | 130 | 0.025/0.029 | 0.006/0.007 | 0.066/0.081 | 0.136/0.157 | 0.233/0.265 |
+| 10 万树 | 前 | 130 | 0.108/0.119 | 0.133/0.140 | 0.271/0.285 | 1.170/1.210 | 1.683/1.747 |
+| 10 万树 | 后 | 130 | 0.028/0.040 | 0.007/0.009 | 0.067/0.082 | 0.146/0.172 | 0.248/0.296 |
+| 100 万树 | 前 | 130 | 0.109/0.135 | 0.122/0.150 | 0.238/0.286 | 1.086/1.306 | 1.555/1.872 |
+| 100 万树 | 后 | 130 | 0.026/0.031 | 0.007/0.008 | 0.068/0.089 | 0.146/0.178 | 0.247/0.307 |
+| 草 4 株/㎡ | 前 | 130 | 0.032/0.053 | 0.003/0.004 | 0.092/0.107 | 0.406/0.463 | 0.533/0.617 |
+| 草 4 株/㎡ | 后 | 200 | 0.033/0.057 | 0.074/0.130 | 0.078/0.165 | 0.048/0.094 | 0.233/0.417 |
+| 草 16 株/㎡ | 前 | 130 | 0.024/0.036 | 0.003/0.004 | 0.056/0.081 | 0.265/0.319 | 0.348/0.418 |
+| 草 16 株/㎡ | 后 | 200 | 0.046/0.061 | 0.069/0.089 | 0.072/0.086 | 0.044/0.054 | 0.231/0.429 |
+
+Unity GPU 计时器返回零，改用 Instruments Metal System Trace。按帧归集植被编码器的活动区间，分项累加对应的计算或顶点、片元时间，包含分片执行。GPU 活跃取这些时间区间的并集，重叠部分只计一次，范围仅含植被。CPU 和 GPU 分轮采样。实景、10 万树和两档草采用移除计时代码后的复采。最终 HZB 修复复验了 A、B，性能场景关闭 HZB。
+
+| 场景 | 版本 | 帧 | 树 Compute | PreZ | Forward | 阴影 | GPU 活跃 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 实景 | 前 | 138 | 4.277/6.427 | 0.957/1.573 | 1.266/1.837 | 2.906/4.433 | 6.860/10.967 |
+| 实景 | 后 | 164 | 0.130/0.171 | 1.385/2.016 | 1.935/2.747 | 2.755/3.650 | 5.152/7.113 |
+| 1 万树 | 前 | 128 | 4.159/6.765 | 0.796/1.090 | 1.063/1.482 | 3.227/5.616 | 6.842/11.244 |
+| 1 万树 | 后 | 138 | 0.105/0.163 | 1.073/1.794 | 1.384/2.139 | 3.906/6.425 | 5.947/9.466 |
+| 10 万树 | 前 | 128 | 4.421/4.874 | 2.775/3.033 | 3.250/3.420 | 15.021/15.861 | 15.529/18.703 |
+| 10 万树 | 后 | 174 | 0.191/0.565 | 2.688/2.760 | 3.017/3.088 | 13.187/13.320 | 16.701/17.223 |
+| 100 万树 | 前 | 157 | 9.472/9.769 | 32.721/33.770 | 49.290/51.129 | 157.259/159.003 | 158.620/160.618 |
+| 100 万树 | 后 | 157 | 1.021/1.033 | 21.843/22.577 | 41.519/46.572 | 164.073/167.273 | 150.953/156.878 |
+| 草 4 株/㎡ | 前 | 135 | 0.000/0.000 | 1.640/2.865 | 2.079/3.500 | 4.401/5.829 | 6.570/9.716 |
+| 草 4 株/㎡ | 后 | 152 | 0.000/0.000 | 2.688/4.524 | 3.027/4.620 | 1.754/2.500 | 5.420/8.796 |
+| 草 16 株/㎡ | 前 | 152 | 0.000/0.000 | 5.381/5.968 | 5.231/5.553 | 14.039/14.577 | 19.350/19.933 |
+| 草 16 株/㎡ | 后 | 165 | 0.000/0.000 | 6.168/7.097 | 5.292/5.645 | 3.508/3.485 | 10.043/11.054 |
+
+| 场景 | Dispatch 前→后 | 草 Draw 前→后 | 树 Draw 前→后 | 树 ComputeBuffer 合计 B 前→后 | 草实例缓冲 B 前→后 |
+|---|---:|---:|---:|---:|---:|
+| 实景 | 1010→11 | 360→321 | 1219→805 | 4,693,920→857,408 | 4,597,056→574,632 |
+| 1 万树 | 1010→11 | 0 | 1219→805 | 6,344,456→1,142,208 | 0 |
+| 10 万树 | 1470→13 | 0 | 1219→805 | 50,190,780→10,193,328 | 0 |
+| 100 万树 | 1485→13 | 0 | 1219→805 | 724,173,028→100,632,288 | 0 |
+| 草 4 株/㎡ | 0 | 378→350 | 0 | 0 | 23,067,328→2,883,416 |
+| 草 16 株/㎡ | 0 | 378→350 | 0 | 0 | 92,269,056→11,533,632 |
+
+Draw 包含深度、颜色和阴影。缓冲按驻留组件持有的 ComputeBuffer 去重，草按实例缓冲实际容量统计。`SystemInfo.maxGraphicsBufferSize` 为 41,747,087,360 B。
+
+10 万树 GPU 活跃均值从 15.529 增至 16.701 ms，首次测得 16.810 ms，复采 P95 从 18.703 降至 17.223 ms。各阶段用时合计从 25.467 降至 19.083 ms，重叠量从 9.938 降至 2.382 ms。按提交二分派发顺序，`d0e5830` 首次在绑定阴影图前合并全部 View 的准备，轨迹由级联间穿插计算变为集中计算。此处保留 C5。二分依据为代码中的派发顺序，中间提交未逐版跑 GPU 计时。百万树阴影分项也有上升，GPU 活跃均值下降。
+
+### 修复与收尾
+
+| 提交 | 类型 | 现象、原因与改法 |
+|---|---|---|
+| `92fc132` | 实现 | URP 17.7 移除旧内部方法导致主光静态初始化失败。按灯光和管线的质量设置计算软阴影参数。 |
+| `ca61dac` | 实现 | 三个着色器在定义顶点输入前引入依赖，统一从 URP Core 引入。 |
+| `43925d2` | 资产 | 重存 LFS Mesh Asset，只移除空的 numLOD、numSections 并更新两处空 LOD 数组拼写。 |
+| `c134135` | 实现 | 首机位 Temporal 可见 3,604，旧写法漏 1,790。Compact 的高半区排名单独加低字前缀，复测遗漏 0。 |
+| `b4b3b47` | 参数 | 向下量化后取区间起点，近处 13 株超过 1 cm。页原点内移半步，同步解码说明及断言，超限 0。 |
+| `c0484dc` | 实现 | 按提交二分定位 `a9144b0` 引入分层逐格除法。密集草 CPU 合计回退，改为按层及页内行列顺序合并 run。16 株/㎡ 各 200 帧复测 Pack 均值 0.372→0.069 ms，Draw 仍为 350。 |
+| `25c6d74` | 实现 | Metal 底部原点深度的首末行平均眼距为 31 / 1,024 m，旧投影 Y 系数为负。第三机位 HZB 开关对比有 96,151 个像素的 RGB 平均绝对差超过 20/255。直接按纹理原点定向后差异为零。 |
+
+未启用平台降级。相对 `f1c8c87`，源文件、程序集和依赖新增 0，核 12，运行完成点 Prepare / TreeField / GrassPage 为 3 / 2 / 1，草页先检查 IsCompleted。原有 Runtime 断言 5 处和 Editor Bake 1 处另计。绘制调用 3 处。无 GraphicsBuffer、资产版本、平台绘制分支或默认值变化。公开字段、菜单、着色器名、材质属性与架构章节保持原样。临时场景、脚本、采样代码和媒体已清理。
+
+## 2026-12-25 性能收敛
+
+基线 `388f96e`。范围为树的可见性与打包、草的编码、驻留与绘制、资产布局和残留清理。结构见 `ARCHITECTURE.md` 第 4 至 9 节。
+
+本轮环境没有 Unity。**真实 Editor 编译、Burst 编译、画面、Frame Debugger、真机与性能全部未验收。** 下面的离线结果只说明逻辑成立。
+
+### 行为变化
+
+- 树和草都要重新执行 Build 命令并保存场景。旧资产与旧序列化字段不再读取。
+- Distance 淡化在视点跳变的当帧就按该位置给出权重，之前会硬切一帧。
+- 草的消退层在撒点时选定。消退比例仍为 `1 - _ScaleDensity`，具体哪一株先消退与之前不同。
+- 草投影默认只到前两级级联，由 `grassShadowCascades` 控制。
+- 草的高度与格盒计入 Terrain 的 Y 位置。Terrain 的 Y 不为 0 时，之前的草会停在错误高度。
+- 关闭 `drawGrass` 后不再剔除和打包草。
+- 单个 Terrain 最多约 419 万棵树，并受设备单个缓冲上限约束。超出的树种报错并跳过，其余照常绘制。
+
+### 修正的既有问题
+
+- Terrain 尺寸不等于 `heightmapResolution - 1` 米时，草的格盒、距离和高度都会错位，超出部分的树会挤进最后一格。现在统一按 `TerrainData.size` 计算。
+- 树的格按顶面中心判断距离，格较大或绘制距离较短时，会剔掉相机附近的树。现在按最近点判断。
+- 相机站在凹地里时，所在格会被地形遮挡误剔。
+- 树离开画面后保留旧 LOD，走近再转回来会先显示粗模。
+- 草的视锥测试不含草叶伸出格盒的部分，屏幕下沿的草尖会提前消失。
+
+### 离线编译
+
+| 项目 | 结果 |
+|---|---|
+| Runtime 与 Editor，C# 9，Unity API 替身 | 零错误 |
+| 12 个 kernel，DXC 输出 DXIL 与 SPIR-V | 通过，SPIR-V 经校验 |
+| 320 个 Pass 变体的顶点与片元 | 通过。`TreeBrak` 的 Stable 变体不含 `discard` |
+
+### 离线执行
+
+kernel 在软件 Vulkan（lavapipe）上执行，C# 为普通 .NET 执行，不经过 Burst。
+
+| 项目 | 结果 |
+|---|---|
+| `FoliageLogicAsserts` | 通过，无 Native 与缓冲泄漏 |
+| 树，改前与改后，1 万棵 6 树种 60 帧 | 可见集合一致。权重只在 Distance 的首帧与视点跳变帧不同，原因见上。Temporal 有 1 棵重新入画的树不再从旧 LOD 淡入 |
+| 树，GPU 与 CPU，1 万、10 万、100 万棵 | 数量与索引一致。10 万棵 Distance 的 397 万条里有 18 条权重相差 1/255 |
+| 草，改前与改后逐株对应 | 240 万株一致。最大位置误差 7.8 毫米 |
+| 草，被跳过的实例 | 全部为零面积 |
+| 草，级联归属 | 级联数 1、2、3、4，太阳高度角 20 至 80 度，可见草的影子都落在采样到它的级联 |
+| 草，随机启停、改密度与预算、Job 延迟完成 | 无泄漏，最终结果与重新加载一致 |
+| 实例解码的 HLSL | 与参考矩阵一致 |
+| 可见性真值，树 | Terrain 512 与 1000 米，CPU 与 GPU：视线内的树无遗漏。修正前 1000 米漏 401 棵次 |
+| 可见性真值，草 | Terrain 300 至 1000 米：可见草叶无遗漏 |
+| 设备缓冲上限调低 | 只丢超限的树种与草页，其余照常绘制，无泄漏 |
+
+### 离线计数
+
+| 项目 | 改前 | 改后 |
+|---|---|---|
+| Dispatch 每帧，1 万棵 6 树种 4 级联 | 约 320 | 约 11 |
+| 树的 GPU 缓冲，同上 | 6.07 MiB，约 497 个 | 0.98 MiB，24 个 |
+| 树的 GPU 绘制次数每帧，同上 | 387 | 255 |
+| 草的实例缓冲，3 种草 | 23.59 MiB | 2.95 MiB |
+
+### 清理
+
+删除只被断言引用的旧实现、空头文件和资产版本号，修正公开 API 拼写，移除 `Docs/Evidence` 的截图。Nature Renderer 入口与风参数别名按用户要求保留。
 
 ## 2026-10-28 修改约束
 
@@ -24,7 +178,7 @@
 
 目标 Editor / Metal 的正式 pass GPU 验证覆盖 alpha `0 / 0.25 / 0.75 / 1`、阈值 `0 / 0.5`、1× / 4× MSAA、普通 / 实例及 Grass Nature Renderer 压缩实例变体，共 40 例：修复前 15 例失败，修复后全部通过。使用原场景 `M_Poplar_leaves`、`M_grass_meadow_03` 的材质副本和原纹理、保留阈值 0，在完全相同视图下各画 Forward / ShadowCaster；216² 内部区域的背景像素从修前 0，变为树叶 25,540、草 28,629，颜色与阴影相同，证明透明背景实际被拒绝。紫色是被拒绝后露出的 clear color。该对照是正式材质 / 纹理在受控 quad 的绘制，不冒充整场景同帧截图或 depth-only atlas 读回。
 
-证据：[像素与编译记录](Evidence/alpha-clip-verification.json)、[原场景材质修前 / 修后对照](Evidence/alpha-zero-material-comparison.jpg)。原 Scene_PBR 也已进入 Play，实际 CPU 树和草可绘制；场景仍有暗部，本项不宣称修复所有树冠亮度问题。PreZ 另用其深度结果遮挡深度测试后方的不透明 quad，8 例验证透明处不挡住背景、全不透明处保持遮挡；4× MSAA 的中间 alpha 保留部分样本覆盖。最终原生编译、日志与清理结果见证据 JSON。宿主 readonly database / TLS 等基础设施日志单列，不能计作渲染错误修复。
+证据：[像素与编译记录](Evidence/alpha-clip-verification.json)、原场景材质修前 / 修后对照。原 Scene_PBR 也已进入 Play，实际 CPU 树和草可绘制；场景仍有暗部，本项不宣称修复所有树冠亮度问题。PreZ 另用其深度结果遮挡深度测试后方的不透明 quad，8 例验证透明处不挡住背景、全不透明处保持遮挡；4× MSAA 的中间 alpha 保留部分样本覆盖。最终原生编译、日志与清理结果见证据 JSON。宿主 readonly database / TLS 等基础设施日志单列，不能计作渲染错误修复。
 
 Todo：源码与场景材质核对、零 alpha 边界修复、原材质 GPU A/B、PreZ 深度、正式编译和临时文件清理逐项记录于证据 JSON。未保存宿主场景或测试设置；无 Bake、材质、设置或资产格式迁移。D3D11 / D3D12 / Vulkan 仍待相同矩阵复验。
 
@@ -67,7 +221,7 @@ GPU 同机位检查还发现颜色 frustum helper 的逐步 uint 位累积路径
 
 Frame Debugger 捕获 2,354 事件。零基事件 666 为 `Landscape/Grass / FoliageShadow`，**138 instances / 1 draw**，目标 `_FoliageMainLightShadowmapTexture_4096x4096_Shadowmap`；事件 460 为 `Landscape/TreeBrak / FoliageShadow`，目标相同。Unity 将 indirect 显示为 Mesh / 0 instances，不能把该值当 args 数量或非空 fade 证据；后者由同帧提交钩子及请求时的 args / index / weight 快照验证。
 
-证据：[结构化样本、Frame Debugger 与收尾记录](Evidence/main-shadow-verification.json)、[CPU Game](Evidence/main-shadow-cpu.jpg)、[GPU Game](Evidence/main-shadow-gpu.jpg)、[只草 Game](Evidence/main-shadow-grass-only.jpg)。图片为各独立运行的当前画面，不作时间 / 风相位完全对齐的像素比较。
+证据：[结构化样本、Frame Debugger 与收尾记录](Evidence/main-shadow-verification.json)、CPU Game、GPU Game、只草 Game。图片为各独立运行的当前画面，不作时间 / 风相位完全对齐的像素比较。
 
 ### 工程检查、恢复与平台边界
 
@@ -103,7 +257,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 | GPU 保持 indirect | 实际 backend=GPU，颜色＋阴影 **184 个 args buffer**，对应独立级联 index 检查仍为 138；按需 GPU 快照完成。Frame Debugger 的 PreZ / Forward 仍返回 Mesh／0 instances 的既有显示，不能将 CPU counts 数组中的零或该 UI 字段当 GPU 绘制数量 |
 | Bounds 配色 | CPU 实例线框画面已见绿色、蓝色等 LOD 色，拒绝项红色，保留真实深度；显示取指定 Game 相机缓存，不再以最后一次 SceneView Cull 决定 |
 
-保留小型[CPU 画面与 LOD Bounds](Evidence/cpu-tree-procedural-bounds.jpg)及[运行、快照、资源身份和 Frame Debugger 记录](Evidence/cpu-tree-procedural-verification.json)。数量用于证明本次实际执行，不是跨不同采集时刻的 CPU/GPU 可见性一致性或性能结论。Frame Debugger 只抽查必要的 PreZ／颜色事件，没有额外逐项重跑历史大矩阵。
+保留小型CPU 画面与 LOD Bounds及[运行、快照、资源身份和 Frame Debugger 记录](Evidence/cpu-tree-procedural-verification.json)。数量用于证明本次实际执行，不是跨不同采集时刻的 CPU/GPU 可见性一致性或性能结论。Frame Debugger 只抽查必要的 PreZ／颜色事件，没有额外逐项重跑历史大矩阵。
 
 ### 收尾
 
@@ -137,7 +291,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 
 草 normal 的受控 A/B 使用同一实例、材质和时间，只切换混合基准。前景区域 RGB 均值：原生 `[123.84649,115.79637,67.12291]`，旧地形 normal `[128.96039,120.48064,68.87077]`，修复世界向上 `[122.84503,114.80688,65.73359]`；两种自定义结果前景 RGB 平均绝对差约 4.9754/255，天空差为 0。该结果说明坡面光照差异的来源；自定义 jitter／旋转／尺度随机算法仍不同于原生，分布修复不要求逐株或逐像素相同。
 
-证据：[原生与正式修复画面](Evidence/grass-repair-native-control.jpg)、[法线受控对照](Evidence/grass-normal-control.jpg)、[固定机位树过渡](Evidence/tree-fast-fade-progress.jpg)、[采样与 Frame Debugger 数据](Evidence/grass-tree-repair-verification.json)。历史草直方图 JSON 的数组数值未改，本轮更正其坐标说明为 X-major `x*16+z` 和对应世界页坐标；避免将标签错误延续为证据。
+证据：原生与正式修复画面、法线受控对照、固定机位树过渡、[采样与 Frame Debugger 数据](Evidence/grass-tree-repair-verification.json)。历史草直方图 JSON 的数组数值未改，本轮更正其坐标说明为 X-major `x*16+z` 和对应世界页坐标；避免将标签错误延续为证据。
 
 ### 验收边界与清理
 
@@ -180,7 +334,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 
 三个版本均实际提交 **59 次 procedural run、8,075 株**，逐草种数与上表左列相同。三者 35 张驻留页（7 基础＋28 细节）的完整上传矩阵哈希、实例数、可见格 byte map 全部相同。由此，在该机位不能把空间稀疏归为 d47 的撒点或数量回归；父提交已存在同一错误分布。各 Play 会话风动画相位未完全对齐，画面对照不作逐像素相等证明。
 
-原生与三个版本的[同机位画面对照](Evidence/grass-native-history-control.jpg)及[数值、页矩阵哈希和空间格数据](Evidence/grass-native-history-verification.json)保留。当前版原生草通过仅在 Play 内关闭 GrassComponent 恢复 Terrain 绘制采集，没有修改 TerrainData。
+原生与三个版本的同机位画面对照及[数值、页矩阵哈希和空间格数据](Evidence/grass-native-history-verification.json)保留。当前版原生草通过仅在 Play 内关闭 GrassComponent 恢复 Terrain 绘制采集，没有修改 TerrainData。
 
 本场景七个原型均为单 submesh／单材质，且自定义引用相同 mesh，因此不是只绘制 submesh 0 漏了花瓣。Forward 草颜色公式在 f985→d47→当前间没有实际改变；ColorVariation 删除的是无调用函数。当前自定义 shader 使用材质 tint／Perlin，不接入 Terrain prototype 的 healthyColor/dryColor；它是原生与自定义的另一处实现差异，尚未用材质／光照隔离量测其视觉贡献。截图中的彩色花丛减少已有位置与计数依据；**剩余色调差异仍未完全归因**，不能宣称改轴序即可与原生逐像素一致。既有 PreZ 开关对照只排除了当前深度 pass 对该机位覆盖的新增影响。
 
@@ -225,7 +379,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 | Temporal 画面推进 | PreZ 关、固定位置继续推进，Tree 3 alpha 为 0.365126 / 0.5314024 / 0.6985164；前两次仍为 4 对，第三次其余树种一对已结束，剩 3 对。Game 树冠 dither 随过渡变化，未见原来因跳过两桶造成的整树缺失 |
 | Frame Debugger | 当前捕获 826 事件，PreZ 529，Forward foliage 278。颜色事件 #600 为 TreeLeave / ForwardLit-Instance stable，LODFactor=0、LodFadeEnable=0；#602 为淡化 Draw，LODFactor=1、LodFadeEnable=1，FOLIAGE_GPU_TEMPORAL 关键词及 _TreeFadeState / _TreeIndexBuffer 均存在。该版将 indirect 显示为 Mesh 且顶点为 0，不能据此判定零实例；非空计数由冻结快照佐证 |
 
-画面保留小型[过渡阶段对照](Evidence/gpu-fade-progress.jpg)，每幅是固定机位 Game 截图的相同裁剪，标注 alpha 属于 Tree 3；图内其他树种各有自身状态。本轮未逐一隔离所有树种的像素，也不将几幅画面扩展为所有机位无 popping 的保证。
+画面保留小型过渡阶段对照，每幅是固定机位 Game 截图的相同裁剪，标注 alpha 属于 Tree 3；图内其他树种各有自身状态。本轮未逐一隔离所有树种的像素，也不将几幅画面扩展为所有机位无 popping 的保证。
 
 ### 草是否变稀疏
 
@@ -233,7 +387,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 
 逐草种读取当前 Terrain detail 数据，按现有 Bake 的页坐标和 BaseDensity 规则重建期望值，与驻留 Bake 页逐像素比对：7 种的 bakedPixelMismatch 和 uploadedPageMismatch 均为 0。原始全密度在当前可见格内的期望实例数为 `5223 / 347 / 416 / 1135 / 636 / 211 / 107`，逐种与加载页实际可见数相等，总计 8,075。因此当前机位没有因为细节页缺失或预算只剩约 1/8 基础层；这不是通过加密度得到的结果。
 
-固定时间的 PreZ 开／关原始 PNG，RGB 通道平均绝对差为 0.003053/255，最大通道差 9；开／再开平均差 0.0001585/255。Game 覆盖没有明显稀疏变化，保留[同机位开关对照](Evidence/grass-prez-count-control.jpg)。JPG 仅用于小型画面留证，统计在编码前的原始 PNG 上计算，原图 SHA-256 和精简数值记录见[验收数据](Evidence/gpu-fade-grass-verification.json)。
+固定时间的 PreZ 开／关原始 PNG，RGB 通道平均绝对差为 0.003053/255，最大通道差 9；开／再开平均差 0.0001585/255。Game 覆盖没有明显稀疏变化，保留同机位开关对照。JPG 仅用于小型画面留证，统计在编码前的原始 PNG 上计算，原图 SHA-256 和精简数值记录见[验收数据](Evidence/gpu-fade-grass-verification.json)。
 
 结论：当前版本在此机位**未复现草数量或覆盖减少**，已有密度资产足量进入可见绘制。`d47c6bd` 的 scatter、ScaleGrassCount、StartBuild 代码块与父版本逐字相同，FoliageResidency / FoliageAssetCodec 整文件相同；原始 PreZ 的透明卡片覆盖错误已由 `5ac2e03` 修复。本轮没有同条件旧版本画面，不能给用户此前的稀疏观感指定唯一历史原因，也不能把当前机位结果推广到整张 Terrain；没有调整密度、重 Bake 或改宿主资产。
 
@@ -271,7 +425,7 @@ Instance Bounds 原先直接读取 TreeSector 共享的 `m_LodNow/m_ChunkMasks`�
 | Frame Debugger | CPU PreZ 开的捕获为 294 事件：Foliage Main Light Shadows 108、Foliage PreZ 78、Forward foliage 82；PreZ 有树叶与草 FoliageDepth。GPU PreZ 关的捕获为 1455 事件：阴影 822 Compute + 207 Mesh，颜色 274 Compute + 70 Mesh + 58 InstancedMesh，无 PreZ 阶段 |
 | Draw 与阴影绑定 | 草抽查为 instanced 事件，FoliageDepth、_GrassElementBuffer、LEqual / ZWrite On，源码对应页内 run 的 DrawMeshInstancedProcedural。树事件抽查为 FoliageDepth / FoliageShadow，绑定 _TreeElementBuffer 与 _TreeIndexBuffer；源码对应 DrawMeshInstancedIndirect，运行时资源身份检查确认各相机／级联的 index/args 独立。该版 Frame Debugger 把 indirect 记为 Mesh，不能把其零顶点／横线解读为实际零实例 |
 
-画面与资源证据仅保留四张：[PreZ 开及最终草树画面](Evidence/cpd-prez-on.png)、[PreZ 关及最终草树画面](Evidence/cpd-prez-off.png)、[树叶 FoliageDepth 与 index 绑定](Evidence/cpd-prez-depth.png)、[树干 FoliageShadow 与 index 绑定](Evidence/cpd-shadow-index.png)。事件计数是该帧的提交事件，包含 GPU 空桶，不能当作非空 Draw 数或性能成绩。阴影只对树执行正式级联路径，未添加草阴影；未扩展测试其他级联数量。
+画面与资源证据仅保留四张：PreZ 开及最终草树画面、PreZ 关及最终草树画面、树叶 FoliageDepth 与 index 绑定、树干 FoliageShadow 与 index 绑定。事件计数是该帧的提交事件，包含 GPU 空桶，不能当作非空 Draw 数或性能成绩。阴影只对树执行正式级联路径，未添加草阴影；未扩展测试其他级联数量。
 
 ### 独立问题、未验收范围与收尾
 
@@ -391,7 +545,7 @@ DrawCalls recorder 全为 0，属于不可用数据，不能报告为零 Draw。
 | T1 Bake 与迁移 | 草基础层及 `4×4` 细节页、独立树候选流；整批校验、变化文件暂存、失败回滚后才提交索引；重复 Mesh 仍保留独立 LOD 槽 | 故障注入与重复 Mesh 定向断言通过；最终 Runtime / Editor Unity 6.6 Managed 编译各 0 diagnostics | 原 `Scene_PBR`、`Scene_NPR` 已 rebake 并 Play；原 `Landscape` 的 `UpdateTerrainGrass` 无变化重跑后 153 个 `.bytes` 数量、大小、纳秒修改时间未变 | 通过；场景和生成资产在宿主工程，不在本包 Git |
 | T2 草流式与驻留 | 每草 prefab 全局 8 细节页、2 Terrain 预算、确定性基础层、页代次与释放重入、运行时密度重建 | 预算 / 密度 / 释放逻辑断言通过；最终编译通过 | 现有 Terrain 多相机压力产生每草种 10 页需求，租约始终 ≤8，远页释放后可重入，快速重入 0；组件关开资源 `1/28/35/15/15 → 0/0/0/0/0 → 1/28/35/15/15`；密度 1→0→0.5→1 的 Draw 与实例数响应 | 当前允许的实景与预算门通过；三块独立 Terrain 实景未做，见限制 |
 | T3 树可见性与 Metal | 可见格先于实例剔除；当前 RenderGraph depth 的 UV 原点驱动保守 HZB；三 lowering 写最终 VisibleIndex，CommandBuffer 顺序上传 | 当前 Editor 导入通过，最终源码编译通过；本次日志无 `HzbOccluded` 等目标 Metal 警告 | 三 lowering / 双 submesh args 各 70/70；相机转 120° 无成片误剔；候选 187 在真实遮挡前后 CPU 为 `True/True/True`、Metal index 为 `True/False/True` | 通过；多 Terrain 地形脊等未在现有场景单独构型 |
-| T4 树 LOD fade | 每相机 hold / now、屏占比迟滞、邻档互补 dither、跨档及传送硬切；正交投影有独立口径 | 透视 / 正交、迟滞 / fade 断言通过；最终编译通过 | 同一候选 187 的 120 帧 Alpha 单调 `0→0.451→0.992`；中间帧 CPU 两桶 `1/1`，Metal args 两桶 `1/1`；[起点](Evidence/t4-fade-start.png)、[中段](Evidence/t4-fade-middle.png)、[终点](Evidence/t4-fade-end.png) 同机位画面未见整棵突现 | 当前画面门通过；截图保存异步，不能把每张实际帧的 Alpha 当成请求值 |
+| T4 树 LOD fade | 每相机 hold / now、屏占比迟滞、邻档互补 dither、跨档及传送硬切；正交投影有独立口径 | 透视 / 正交、迟滞 / fade 断言通过；最终编译通过 | 同一候选 187 的 120 帧 Alpha 单调 `0→0.451→0.992`；中间帧 CPU 两桶 `1/1`，Metal args 两桶 `1/1`；起点、中段、终点 同机位画面未见整棵突现 | 当前画面门通过；截图保存异步，不能把每张实际帧的 Alpha 当成请求值 |
 | T5 主光 CSM | 每相机每级联独立 index / args；fallback 角点改用正向世界视锥；实例与原生树偏置、软阴影按 URP 规则 | 最终源码与 Editor 导入通过 | 修后 3/3 球心在相机前，目标树入有效球；1/2/3/4 级联 atlas 均有实例投影，1/2/4 级联分别做最终地面强度 1→0→1 A/B；固定 TerrainCollider 地表点距相机 112/121/129 m，129 m 不再观察到该点实时影。Frame Debugger 地形渐隐常量 `z=0.0002959, w=-3.847756` 对应 128 m 截止 | 当前场景主光接影与 128 m 边界通过；原生 caster 并存、镜头外 caster 仅有代码链审查，未单独隔离 GPU 样本 |
 | T6 VT / SH / Bound | VT 页有效性与普通地形回退、反馈数据自持；草树实例场景 `ambientProbe` 和逆转置法线；Bound 保留真实深度。相邻 VT shader 主光级联与软阴影变体已拆开 | 最终草树源码编译、VT ShaderImporter 成功；本次日志无反馈数组失效；修后 Terrain Forward 同时出现 `_MAIN_LIGHT_SHADOWS_CASCADE` / `_SHADOWS_SOFT` | VT 页表 alpha `0→255`、未就绪 / 越界 / 停用时地表有色；天空 Color / Skybox A/B 与同材质 Forward 间接光量级对照；转动 Play 相机后的 Bound depth / Gizmo 开关对照 | 三项独立验收通过；未做逐像素 VT 或 SH 数值读回。宿主 readonly database 报错另列，不归入植被通过项 |
 | T7 性能与工程交付 | 架构与 README 对齐、仅保留正式运行路径；临时验收入口、编译产物和工作树 AppleDouble 已删 | 最终 Runtime / Editor Unity 6.6 Managed 编译各 0 error / 0 warning，Editor 删除临时入口后再次 Tundra 成功；`git diff --check` 与旧类型 / 全图草路径扫描通过 | VT 最后修复后、Frame Debugger 关闭，60 帧预热 + 300 连续有效帧：CPU Total P95 **17.767 ≤ 19.672 ms**，GPU P95 **11.980 ≤ 48.975 ms**；Draw 均值 202.5、RSS 2602.0→2601.9 MiB、图形驱动分配估计 856.8 MiB、驻留 1 Terrain / 28 页、页命中 / 驱逐 10080 / 0 | 当前必需工程门通过；本包由包含本记录的 `main` 提交交付，相邻 VT 修复见 `c81df93` |
@@ -521,7 +675,7 @@ LOD 增补了正交相机的固定屏半径投影，颜色与主光阴影均走�
 | 双视点 LOD fade、屏占比迟滞、传送硬切 | 部分实现 | Bake 阈值、FOV 单位、全 LOD bounds 已修并重烘；状态断言、CPU/GPU 双桶和同树冠三张画面已验；截图异步限制见 T4 |
 | 每相机 / 每 CSM 级联独立树阴影索引 | 未实现 | 1/2/3/4 级联 atlas 与最终地面接影已验；128 m 边界定点验收见 T5，原生 caster 并存 / 镜头外 GPU 样本未单独隔离 |
 | VT 缺页回退、天空 SH、Bound 深度 | 已修、验收不全 | 三问题独立验收；VT 主光级联与软阴影变体额外修复见 T6 |
-| 固定顺序 `[16k,16k+16)`、顺序前缀、旧全图 buffer | 被较新 Upload 方案替代 | 删除旧路径，不恢复 |
+| 固定顺序 `16k,16k+16)`、顺序前缀、旧全图 buffer | 被较新 Upload 方案替代 | 删除旧路径，不恢复 |
 | 内部 BVH、草 mesh LOD、可变格、跨块双归属、点 / 聚光灯阴影 | 明确排除 | 不计欠账 |
 
 ### 性能与驻留
@@ -550,9 +704,9 @@ LOD 增补了正交相机的固定屏半径投影，颜色与主光阴影均走�
 
 ### 画面证据
 
-- [主光 atlas](Evidence/t5-shadow-atlas.png)、[阴影强度 0](Evidence/t5-shadow-strength-zero.png)、[阴影强度 1](Evidence/t5-shadow-strength-one.png)：当前 3 级联写入与地面响应。
-- [Bound 开](Evidence/t6-bound-on-y20.png)、[Bound 关](Evidence/t6-bound-off-y20.png)：Play 相机转至 Y=20° 的同机位对照。异常笔直分界来自宿主 URP Render Scale 0.66 下 GameView depth-copy / Gizmo 尺寸不一致；宿主 `UniversalAsset.asset` 已保存 Render Scale 1。真实前景遮挡保留。
-- [天空 Color](Evidence/t6-sh-color.png)、[天空 Skybox](Evidence/t6-sh-skybox.png)：实例草树视觉 A/B，已恢复 Skybox / 强度 1；没有同材质 Forward 数值对照。
+- [主光 atlas、阴影强度 0、阴影强度 1：当前 3 级联写入与地面响应。
+- Bound 开、Bound 关：Play 相机转至 Y=20° 的同机位对照。异常笔直分界来自宿主 URP Render Scale 0.66 下 GameView depth-copy / Gizmo 尺寸不一致；宿主 `UniversalAsset.asset` 已保存 Render Scale 1。真实前景遮挡保留。
+- 天空 Color、天空 Skybox：实例草树视觉 A/B，已恢复 Skybox / 强度 1；没有同材质 Forward 数值对照。
 - VT Terrain 色面与 Bound 线框是独立问题。VT 包位于本包 Git 外；当前机位正常，缺页 / 越界六状态还未全部通过。
 
 ### 工程与交付边界

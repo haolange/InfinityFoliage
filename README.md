@@ -19,7 +19,7 @@
 | 命令 | 作用 |
 |---|---|
 | `BuildTerrainGrass` | 补齐草组件。`numSection` 取 `(heightmapResolution - 1) / 32`；该差能被 32 整除时，每格对应 32 个高度图采样。接着执行更新。 |
-| `UpdateTerrainGrass` | 读取细节层，写成每种草的基础层和 `4×4` 细节页。 |
+| `UpdateTerrainGrass` | 读取细节层，写成每种草的基础层和 `4×4` 细节页，并从高度图重建格盒。 |
 | `BuildTerrainTree` | 补齐树组件，从 prefab 的 `LODGroup` 建立网格与 LOD。树的 `numSection` 保持组件值，默认 16。接着执行更新。 |
 | `UpdateTerrainTree` | 把当前树实例写成每种树一份候选资产。 |
 
@@ -42,6 +42,7 @@
 | Tree Pre Z（`treePreZ`） | 开 | 深度 Pass 先写入当前深度，颜色 Pass 复用本次准备结果 |
 | Cast Tree Main Shadows | 开 | 树的主光投影 |
 | Cast Grass Main Shadows | 关 | 草的主光投影 |
+| Grass Shadow Cascades | 2 | 草投影到最近的几级级联，1 到 4 |
 | Grass / Tree Distance Scale | 1 | 乘进入 Play 前的 Terrain 绘制距离 |
 
 **Tree Visibility**
@@ -61,14 +62,14 @@
 | 控件 | 默认 | 说明 |
 |---|---|---|
 | Resident Terrain Budget | 2 | 同时驻留的 Terrain 数，最小 1 |
-| Grass Detail Page Budget | 8 | 每个草 prefab 跨 Terrain 的细节页数。0 表示只保留基础层 |
+| Grass Memory Budget | 256 | 全部草实例缓冲的 MiB 预算，跨 Terrain 共用。基础层始终保留，0 表示不加载细节页。移动端建议从 64 开始 |
 | Page Visibility Hold Frames | 12 | 细节页离开视锥后继续参与选择的帧数 |
 
 预算可以在 Play 中调整。`4×4` 页划分和基础层公式属于资产格式，运行时不能改。
 
 `TreeComponent` 的 Rendering Overrides 可以覆盖本 Terrain 的距离、后端、遮挡、淡化、过渡带、迟滞和主光投影。`Fade Duration` 默认 0.5 秒，只用于时间窗。`GrassComponent` 可以覆盖绘制距离和主光投影。草组件勾选 Override Main Shadows 后，由 Cast Main Shadows Override 决定本 Terrain 是否投影。
 
-主光的阴影距离和级联仍在 URP 资产中设置。树投影按每个级联单独收集投射体，颜色画面之外的树可以投影。草投影复用所属相机这次已经可见的页和 run。
+主光的阴影距离和级联仍在 URP 资产中设置。树投影按每个级联单独收集投射体，颜色画面之外的树可以投影。草投影只取所属相机这次可见的格，每格只画进会采样到其影子的级联。
 
 时间窗在档位变化后使用一段共享的 `fadeDuration`，连续移动时每次只在相邻两档之间过渡。距离模式按当前屏幕占比混合，相机停下后混合结果保持不变。切换后端、淡化模式或淡化开关时，当帧按新状态硬切。
 

@@ -53,20 +53,14 @@ Shader "Landscape/Grass"
 			float _RecalculateWindNormals;
 			float4 _TopTint, _BottomTint;
 			float4 _DarkTint, _TintVariation;
-			float4 _TrunkBendFactor;
 			float4 _DarkFadeness, _WindFadeness, _AlphaFadeness;
 		};
 
-		int _TerrainSize;
-		float2 _WindFade;
-		float4 _TerrainPivotScaleY;
-		Texture2D _AlbedoTexture, _NomralTexture, _TerrainHeightmap, _TerrainNormalmap;
+		float4 _TerrainHeightTransform, _TerrainPivotScaleY;
+		Texture2D _AlbedoTexture, _NomralTexture, _TerrainHeightmap;
     	SamplerState sampler_AlbedoTexture, sampler_NomralTexture;
 
-		#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
-		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Input.hlsl"
-		#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/UnityInstancing.hlsl"
-		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/UnityInput.hlsl"
+		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 		
@@ -77,21 +71,19 @@ Shader "Landscape/Grass"
 		#include "Include/ProceduralInstance.hlsl"
 		#include "Packages/com.infinity.render-foliage/Shader/Foliage/Include/Foliage.hlsl"
 
-		void GrassInstancePosition(uint instanceId, float4 vertexOS, float2 uv0, out float3 worldPos, out float3 objectPos, out float3 terrainNormal)
+		void GrassInstancePosition(GrassInstance instance, float4 vertexOS, float2 uv0, out float3 worldPos, out float3 objectPos)
 		{
-			GrassElement grassElement = _GrassElementBuffer[instanceId + _InstanceOffset];
-			worldPos = mul(grassElement.matrix_World, vertexOS).xyz;
-			objectPos = float3(grassElement.matrix_World[0].w, grassElement.matrix_World[1].w, grassElement.matrix_World[2].w);
-			float2 sampleUV = (objectPos.xz - _TerrainPivotScaleY.xz) * rcp(_TerrainSize);
+			worldPos = mul(instance.matrixWorld, vertexOS).xyz;
+			objectPos = float3(instance.matrixWorld[0].w, instance.matrixWorld[1].w, instance.matrixWorld[2].w);
+			float2 sampleUV = ((objectPos.xz - _TerrainPivotScaleY.xz) * _TerrainHeightTransform.xy) + _TerrainHeightTransform.zw;
 			float4 sampledHeight = _TerrainHeightmap.SampleLevel(Global_bilinear_clamp_sampler, sampleUV, 0, 0);
-			float height = UnpackHeightmap(sampledHeight) * (_TerrainPivotScaleY.w * 2);
-			terrainNormal = _TerrainNormalmap.SampleLevel(Global_bilinear_clamp_sampler, sampleUV, 0, 0).xyz * 2 - 1;
+			float height = _TerrainPivotScaleY.y + (UnpackHeightmap(sampledHeight) * (_TerrainPivotScaleY.w * 2));
 			worldPos.y += height;
 			objectPos.y += height;
 
 			float windFade;
 			float scaleFade;
-			PerVertexFade(objectPos, windFade, scaleFade);
+			PerVertexFade(objectPos, instance.fading, windFade, scaleFade);
 			WindInput windInput;
 			windInput.fade = windFade;
 			windInput.flutter = 1;
@@ -262,7 +254,6 @@ Shader "Landscape/Grass"
             #pragma fragment frag
 
 			#pragma shader_feature _ColorMap
-			#pragma shader_feature _PivotFromUV1
 
 			#pragma multi_compile _ _SHADOWS_SOFT
 			#pragma multi_compile _ _MAIN_LIGHT_SHADOWS
@@ -272,43 +263,34 @@ Shader "Landscape/Grass"
 			{
 				uint InstanceId : SV_InstanceID;
 				float2 uv0 : TEXCOORD0;
-				float4 uv1 : TEXCOORD1;
-				float4 color : COLOR;
 				float3 normalOS : NORMAL;
 				float4 vertexOS : POSITION;
 			};
 
 			struct Varyings
 			{
-				uint PrimitiveId  : SV_InstanceID;
 				float2 uv0 : TEXCOORD0;
-				float4 uv1 : TEXCOORD1;
-				float2 noise : TEXCOORD2;
-				float4 color : COLOR;
+				float2 noise : TEXCOORD1;
 				float3 normalWS : NORMAL;
-				float4 vertexWS : TEXCOORD3;
+				float4 vertexWS : TEXCOORD2;
 				float4 vertexCS : SV_POSITION;
 			};
 
 			Varyings vert(Attributes input)
 			{
 				Varyings output = (Varyings)0;
-				output.PrimitiveId = input.InstanceId;
 				float3 worldPos;
 				float3 objectPos;
-				float3 terrainNormal;
-				GrassInstancePosition(input.InstanceId, input.vertexOS, input.uv0, worldPos, objectPos, terrainNormal);
+				GrassInstance instance = LoadGrassInstance(input.InstanceId);
+				GrassInstancePosition(instance, input.vertexOS, input.uv0, worldPos, objectPos);
 				output.noise.y = PerlinNoise(objectPos.xz, _DarkVariation);
 				output.noise.x = PerlinNoise(objectPos.xz, _ColorVariation);
 				output.noise.y *= 1.0 - saturate((distance(objectPos, _WorldSpaceCameraPos) - _DarkFadeness.x) / _DarkFadeness.y);
 
 				output.uv0 = input.uv0;
-				output.uv1 = input.uv1;
-				output.color = input.color;
 				output.vertexWS = float4(worldPos, 1);
 				output.vertexCS = mul(unity_MatrixVP, output.vertexWS);
-				GrassElement grassElement = _GrassElementBuffer[input.InstanceId + _InstanceOffset];
-				output.normalWS = TransformFoliageNormal(grassElement.matrix_World, input.normalOS);
+				output.normalWS = TransformFoliageNormal(instance.matrixWorld, input.normalOS);
 				output.normalWS = lerp(float3(0, 1, 0), output.normalWS, _VertexNormalStrength);
 				return output;
 			}
@@ -316,10 +298,8 @@ Shader "Landscape/Grass"
 			float4 frag(Varyings input) : SV_Target
 			{
 				//Geometry Context
-				GrassElement grassElement = _GrassElementBuffer[input.PrimitiveId + _InstanceOffset];
 				float3 normalWS = input.normalWS;
 				float3 worldPos = input.vertexWS.xyz;
-				float3 objectPos = float3(grassElement.matrix_World[0].w, grassElement.matrix_World[1].w, grassElement.matrix_World[2].w);
 
 				//Surface
 				float4 baseColor = _AlbedoTexture.Sample(sampler_AlbedoTexture, input.uv0);
@@ -394,8 +374,7 @@ Shader "Landscape/Grass"
                 Varyings output = (Varyings)0;
                 float3 worldPos;
                 float3 objectPos;
-                float3 terrainNormal;
-                GrassInstancePosition(input.InstanceId, input.vertexOS, input.uv0, worldPos, objectPos, terrainNormal);
+                GrassInstancePosition(LoadGrassInstance(input.InstanceId), input.vertexOS, input.uv0, worldPos, objectPos);
                 output.uv0 = input.uv0;
                 output.vertexCS = mul(unity_MatrixVP, float4(worldPos, 1));
                 return output;
@@ -441,10 +420,10 @@ Shader "Landscape/Grass"
             Varyings vert(Attributes input)
             {
                 Varyings output;
-                float3 worldPos, objectPos, terrainNormal;
-                GrassInstancePosition(input.instanceId, input.vertexOS, input.uv0, worldPos, objectPos, terrainNormal);
-                GrassElement element = _GrassElementBuffer[input.instanceId + _InstanceOffset];
-                float3 normalWS = TransformFoliageNormal(element.matrix_World, input.normalOS);
+                float3 worldPos, objectPos;
+                GrassInstance instance = LoadGrassInstance(input.instanceId);
+                GrassInstancePosition(instance, input.vertexOS, input.uv0, worldPos, objectPos);
+                float3 normalWS = TransformFoliageNormal(instance.matrixWorld, input.normalOS);
                 output.uv0 = input.uv0;
                 output.vertexCS = ApplyShadowClamping(mul(UNITY_MATRIX_VP, float4(ApplyShadowBias(worldPos, normalWS, _LightDirection), 1)));
                 return output;

@@ -36,6 +36,9 @@ namespace Landscape.FoliagePipeline
         internal int renderId;
         internal FrustumPlane* shadowPlanes;
         internal int4 shadowPlaneCounts;
+        internal int shadowCascades;
+        internal float4x4 shadowSpheres;
+        internal float3 lightDirection;
 
         public bool isShadow
         {
@@ -64,20 +67,20 @@ namespace Landscape.FoliagePipeline
         void OnEnable()
         {
             FoliageComponents.Add(this);
-            OnRegiste();
+            OnRegister();
         }
 
         void OnDisable()
         {
-            UnRegiste();
+            OnUnregister();
             FoliageComponents.Remove(this);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        protected abstract void OnRegiste();
+        protected abstract void OnRegister();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        protected abstract void UnRegiste();
+        protected abstract void OnUnregister();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public abstract void Cull(CommandBuffer cmdBuffer, in FoliageView view, in NativeList<JobHandle> taskHandles);

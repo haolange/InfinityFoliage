@@ -38,7 +38,6 @@ namespace Landscape.FoliagePipeline.Editor
                 {
                     treeComponent.treeSectors[index] = new TreeSector();
                     treeComponent.treeSectors[index].treeIndex = index;
-                    treeComponent.treeSectors[index].RebuildSpatialGrid(treeComponent.numSection, terrainData.heightmapResolution - 1, SelectObject.transform.position, terrainData.bounds);
 
                     TreePrototype treePrototype = terrainData.treePrototypes[index];
                     List<Mesh> meshes = new List<Mesh>();
@@ -121,7 +120,7 @@ namespace Landscape.FoliagePipeline.Editor
                             updateTreeTask.treePrototype = treePrototype;
                             updateTreeTask.treeInstances = terrainData.treeInstances;
                             updateTreeTask.treePrototypes = terrainData.treePrototypes;
-                            updateTreeTask.treeTransfroms = treeSector.transforms;
+                            updateTreeTask.treeTransforms = treeSector.transforms;
                             updateTreeTask.terrainPosition = selectObject.transform.position;
                         }
                         GCHandle taskHandle = GCHandle.Alloc(updateTreeTask);
@@ -151,14 +150,15 @@ namespace Landscape.FoliagePipeline.Editor
             {
                 var treeComponent = selectObject.GetComponent<TreeComponent>();
                 if (treeComponent == null) { continue; }
-                treeComponent.BakeAfterTransforms();
+                TerrainData terrainData = selectObject.GetComponent<Terrain>().terrainData;
                 string assetKey = FoliageAssetWriter.AssetKey(selectObject);
                 List<FoliageAssetWriter.Entry> entries = new List<FoliageAssetWriter.Entry>(treeComponent.treeSectors.Length);
                 for (int i = 0; i < treeComponent.treeSectors.Length; ++i)
                 {
                     TreeSector sector = treeComponent.treeSectors[i];
                     if (sector == null || sector.transforms == null) { throw new InvalidOperationException("Tree candidates were not generated."); }
-                    entries.Add(new FoliageAssetWriter.Entry("tree_" + sector.treeIndex, FoliageAssetCodec.EncodeTree(sector.treeIndex, sector.transforms)));
+                    int[] cellCounts = sector.SortTransforms(treeComponent.numSection, selectObject.transform.position, terrainData.size);
+                    entries.Add(new FoliageAssetWriter.Entry("tree_" + sector.treeIndex, FoliageAssetCodec.EncodeTree(sector.treeIndex, sector.transforms, cellCounts)));
                 }
                 treeRequests.Add(new FoliageAssetWriter.Request(assetKey, "tree_", entries));
                 bakedTrees.Add(treeComponent);
@@ -197,13 +197,12 @@ namespace Landscape.FoliagePipeline.Editor
                 grassComponent.terrain = terrain;
                 grassComponent.terrainData = terrainData;
                 grassComponent.numSection = (terrainData.heightmapResolution - 1) / 32;
-                grassComponent.OnSave();
 
                 grassComponent.grassSectors = new GrassSector[terrainData.detailPrototypes.Length];
 
                 for (int index = 0; index < terrainData.detailPrototypes.Length; ++index)
                 {
-                    grassComponent.grassSectors[index] = new GrassSector(grassComponent.boundSector.sections.Length);
+                    grassComponent.grassSectors[index] = new GrassSector(grassComponent.numSection * grassComponent.numSection);
                     grassComponent.grassSectors[index].grassIndex = index;
 
                     DetailPrototype detailPrototype = terrainData.detailPrototypes[index];
@@ -232,11 +231,9 @@ namespace Landscape.FoliagePipeline.Editor
                     }
                     grassComponent.grassSectors[index].grass = new FoliageMesh(meshes.ToArray(), materials.ToArray(), lodInfos);
 
-                    for (int k = 0; k < grassComponent.boundSector.sections.Length; ++k)
+                    for (int k = 0; k < grassComponent.grassSectors[index].sections.Length; ++k)
                     {
-                        GrassSection grassSection = new GrassSection();
-                        grassSection.boundIndex = k;
-                        grassComponent.grassSectors[index].sections[k] = grassSection;
+                        grassComponent.grassSectors[index].sections[k] = new GrassSection();
                     }
                 }
 
@@ -331,8 +328,7 @@ namespace Landscape.FoliagePipeline.Editor
             for (int i = 0; i < bakedGrass.Count; ++i)
             {
                 GrassComponent grassComponent = bakedGrass[i];
-                grassComponent.terrain = grassComponent.GetComponent<Terrain>();
-                grassComponent.terrainData = grassComponent.terrain.terrainData;
+                grassComponent.OnSave();
                 int[][] speciesCounts = bakedCounts[i];
                 for (int species = 0; species < speciesCounts.Length; ++species)
                 {
@@ -342,8 +338,6 @@ namespace Landscape.FoliagePipeline.Editor
                     {
                         grassSector.sections[section].count = sectionCounts[section];
                     }
-                    grassSector.BuildPackedOffsets();
-                    grassSector.BuildTightBound(grassComponent.boundSector);
                 }
                 grassComponent.assetKey = grassRequests[i].assetKey;
                 EditorUtility.SetDirty(grassComponent);

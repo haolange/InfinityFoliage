@@ -14,10 +14,7 @@ Shader "Landscape/TreeLeave"
 	}
 
 	HLSLINCLUDE
-		#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
-		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Input.hlsl"
-		#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/UnityInstancing.hlsl"
-		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/UnityInput.hlsl"
+		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 		#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -137,7 +134,7 @@ Shader "Landscape/TreeLeave"
 			#pragma multi_compile _ _SHADOWS_SOFT
 			#pragma multi_compile _ _MAIN_LIGHT_SHADOWS
 			#pragma multi_compile _ _MAIN_LIGHT_SHADOWS_CASCADE
-			#pragma multi_compile _ FOLIAGE_LOD_WEIGHT FOLIAGE_GPU_TEMPORAL
+			#pragma multi_compile _ FOLIAGE_LOD_FADE
 
 			#include "Include/Foliage.hlsl"
 			#include "Include/Transmission.hlsl"
@@ -152,34 +149,35 @@ Shader "Landscape/TreeLeave"
 
 			struct Varyings
 			{
-				uint PrimitiveId  : SV_InstanceID;
 				float2 uv0 : TEXCOORD0;
 				float3 normalWS : NORMAL;
 				float4 vertexCS : SV_POSITION;
 				float4 vertexWS : TEXCOORD1;
+#if defined(FOLIAGE_LOD_FADE)
 				nointerpolation float lodFactor : TEXCOORD2;
+#endif
 			};
 
 			Varyings vert(Attributes input)
 			{
 				Varyings output = (Varyings)0;
-				output.PrimitiveId  = _TreeIndexBuffer[input.InstanceId];
-				TreeElement treeElement = _TreeElementBuffer[output.PrimitiveId];
+				TreeInstance instance = LoadTreeInstance(input.InstanceId);
 
 				output.uv0 = input.uv0;
-				output.normalWS = TransformFoliageNormal(treeElement.matrix_World, input.normalOS);
-				output.vertexWS = mul(treeElement.matrix_World, input.vertexOS);
+				output.normalWS = TransformFoliageNormal(instance.matrixWorld, input.normalOS);
+				output.vertexWS = mul(instance.matrixWorld, input.vertexOS);
 				output.vertexCS = mul(UNITY_MATRIX_VP, output.vertexWS);
-				output.lodFactor = FoliageLodFactor(input.InstanceId);
+#if defined(FOLIAGE_LOD_FADE)
+				output.lodFactor = instance.lodFactor;
+#endif
 				return output;
 			}
 
 			float4 frag(Varyings input) : SV_Target
 			{
-				if (_LodFadeEnable > 0.5)
-				{
-					LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
-				}
+#if defined(FOLIAGE_LOD_FADE)
+				LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
+#endif
 
 				//Surface
 				float4 baseColor = _AlbedoTexture.Sample(sampler_AlbedoTexture, input.uv0);
@@ -223,7 +221,7 @@ Shader "Landscape/TreeLeave"
             #pragma target 4.5
             #pragma vertex vert
             #pragma fragment frag
-            #pragma multi_compile _ FOLIAGE_LOD_WEIGHT FOLIAGE_GPU_TEMPORAL
+            #pragma multi_compile _ FOLIAGE_LOD_FADE
 
             #include "Include/Foliage.hlsl"
 
@@ -239,26 +237,28 @@ Shader "Landscape/TreeLeave"
             {
                 float2 uv0 : TEXCOORD0;
                 float4 vertexCS : SV_POSITION;
+#if defined(FOLIAGE_LOD_FADE)
                 nointerpolation float lodFactor : TEXCOORD1;
+#endif
             };
 
             Varyings vert(Attributes input)
             {
                 Varyings output = (Varyings)0;
-                uint index = _TreeIndexBuffer[input.InstanceId];
-                TreeElement element = _TreeElementBuffer[index];
+                TreeInstance instance = LoadTreeInstance(input.InstanceId);
                 output.uv0 = input.uv0;
-                output.vertexCS = mul(UNITY_MATRIX_VP, mul(element.matrix_World, input.vertexOS));
-                output.lodFactor = FoliageLodFactor(input.InstanceId);
+                output.vertexCS = mul(UNITY_MATRIX_VP, mul(instance.matrixWorld, input.vertexOS));
+#if defined(FOLIAGE_LOD_FADE)
+                output.lodFactor = instance.lodFactor;
+#endif
                 return output;
             }
 
             float4 frag(Varyings input) : SV_Target
             {
-                if (_LodFadeEnable > 0.5)
-                {
-                    LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
-                }
+#if defined(FOLIAGE_LOD_FADE)
+                LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
+#endif
                 float4 baseColor = _AlbedoTexture.Sample(sampler_AlbedoTexture, input.uv0);
                 clip(baseColor.a > 0.0 ? baseColor.a - _AlphaThreshold : -1.0);
                 return float4(0, 0, 0, baseColor.a);
@@ -357,7 +357,7 @@ Shader "Landscape/TreeLeave"
             #pragma target 4.5
             #pragma vertex vert
             #pragma fragment frag
-            #pragma multi_compile _ FOLIAGE_LOD_WEIGHT FOLIAGE_GPU_TEMPORAL
+            #pragma multi_compile _ FOLIAGE_LOD_FADE
 
             #include "Include/Foliage.hlsl"
 
@@ -375,17 +375,20 @@ Shader "Landscape/TreeLeave"
             {
                 float2 uv0 : TEXCOORD0;
                 float4 vertexCS : SV_POSITION;
+#if defined(FOLIAGE_LOD_FADE)
                 nointerpolation float lodFactor : TEXCOORD7;
+#endif
             };
 
             Varyings vert(Attributes input)
             {
                 Varyings output;
-                output.lodFactor = FoliageLodFactor(input.InstanceId);
-                uint index = _TreeIndexBuffer[input.InstanceId];
-                TreeElement element = _TreeElementBuffer[index];
-                float3 positionWS = mul(element.matrix_World, input.vertexOS).xyz;
-                float3 normalWS = TransformFoliageNormal(element.matrix_World, input.normalOS);
+                TreeInstance instance = LoadTreeInstance(input.InstanceId);
+#if defined(FOLIAGE_LOD_FADE)
+                output.lodFactor = instance.lodFactor;
+#endif
+                float3 positionWS = mul(instance.matrixWorld, input.vertexOS).xyz;
+                float3 normalWS = TransformFoliageNormal(instance.matrixWorld, input.normalOS);
                 output.uv0 = input.uv0;
                 output.vertexCS = mul(UNITY_MATRIX_VP, float4(ApplyShadowBias(positionWS, normalWS, _LightDirection), 1));
                 output.vertexCS = ApplyShadowClamping(output.vertexCS);
@@ -396,10 +399,9 @@ Shader "Landscape/TreeLeave"
             {
                 float4 baseColor = _AlbedoTexture.Sample(sampler_AlbedoTexture, input.uv0);
                 clip(baseColor.a > 0.0 ? baseColor.a - _AlphaThreshold : -1.0);
-                if (_LodFadeEnable > 0.5)
-                {
-                    LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
-                }
+#if defined(FOLIAGE_LOD_FADE)
+                LODDitheringTransition(input.vertexCS.xy, input.lodFactor);
+#endif
                 return 0;
             }
             ENDHLSL

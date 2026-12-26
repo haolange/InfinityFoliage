@@ -28,25 +28,23 @@ git 分支只在用户明确要求，或当前明确处于 Worktree 模式时创
 
 草和树维持独立的数据与绘制。只挂 `TreeComponent` 必须能够运行。
 
-一次相机渲染只准备一次颜色结果，键为 `FoliageCameraData.renderId`。顺序是驻留更新、组件盒粗剔、`Cull`、一次 `CompleteAll`、`Pack`、`Draw`。主光 Pass 执行时由它完成这次准备，再按级联绘制；它不执行时，`treePreZ` 开启则由深度 Pass 准备，关闭则由颜色 Pass 准备。主光每个级联单独打包和绘制树，使用该级联自己的索引和计数。草阴影复用本次颜色可见页和 run。
+一次相机渲染只准备一次，键为 `FoliageCameraData.renderId`，由最先执行的 Pass 在绑定 RenderTarget 之前完成。顺序是驻留更新、组件盒粗剔、`Cull`、一次 `CompleteAll`、`Pack`。颜色与全部主光级联在这一次里一起得到结果，之后各 Pass 只 `Draw`。树的每个级联使用自己的段和计数。草阴影只取本次颜色可见的格，并按级联球归属分到前 `grassShadowCascades` 级。
 
 草页 scatter 使用页私有 `JobHandle`。未完成时继续使用旧缓冲，首次无缓冲则跳过该页。scatter 不进入 Pass 共享的 `taskHandles`。
 
-草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式、页轴和版本保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`、`Version`。细节页预算按 prefab 实体标识计数，`grassIndex` 只表示单个 Terrain 的细节层序号。`GetDetailLayer` 按 `[y, x]` 读取。
+草的运行数据是每种一份基础层加 `4×4` 细节页。基础层公式和页轴保持 `FoliageAssetCodec` 的 `BaseDivisor`、`PageAxis`。`grassMemoryBudget` 是跨 Terrain 和草种的全局字节预算，基础层始终保留，细节页的取舍只在 `FoliageResidency` 决定。页内先常驻层后消退层，跳过的格和层必须在 `PerVertexFade` 下已是零面积，改动其中一处时同步 `GrassCellLayers`。`GetDetailLayer` 按 `[y, x]` 读取。格、格盒和 Morton 一律按 `TerrainData.size` 计算，高度图分辨率只用于采样高度。
 
-树的运行数据是 Morton 排序后的候选流和 `{offset, count}` 格段。可见性中间表示宽 64。CPU 以 `DrawMeshInstancedProcedural` 提交已知计数，不分配 indirect 参数。GPU 以掩码、计数、前缀和、压缩写入索引与参数，再 `DrawMeshInstancedIndirect`。正常帧不读回数量来决定是否绘制。
+每个 Terrain 一份 `TreeField`，持有全部树种的候选、每相机视图和 GPU 资源；`TreeSector` 只描述树种。候选在 Bake 时按「格 → Morton」排序，运行时切成平铺的 64 宽 `TreeChunk`。两个后端输出同一 Arena 布局，段由 View、树种、LOD、Stable/Fade 决定。CPU 以 `DrawMeshInstancedProcedural` 提交已知计数，不分配 indirect 参数。GPU 用一次前缀和写入全部偏移与参数，再 `DrawMeshInstancedIndirect`；Dispatch 数不随树种、LOD 和级联增长。正常帧不读回数量来决定是否绘制。
 
-LOD 淡化只有 `Temporal` 与 `Distance`。时间窗从已提交的 stable 档逐档追赶，视点不连续时硬切。距离权重与索引同槽，不写入矩阵或包围盒。阴影共用所属相机的 LOD 状态，并按级联可见位过滤。
+LOD 淡化只有 `Temporal` 与 `Distance`。时间窗从已提交的 stable 档逐档追赶，视点不连续时硬切。权重写在 Arena entry 内，不写入矩阵或包围盒。阴影共用所属相机的 LOD 状态，并按级联可见位过滤。
 
-`treeOcclusion` 是遮挡的保存值。层次 Z 缓冲只在 GPU 后端生效；关闭或视点不连续时清除有效状态。投影与构建该缓冲时的 `TextureUVOrigin` 一致。
+`treeOcclusion` 是遮挡的保存值。层次 Z 缓冲只在 GPU 后端生效，关闭或视点不连续时清除有效状态。投影与深度纹理的 `TextureUVOrigin` 一致。改动时在静止机位核对开关 HZB 的画面和可见集合。
 
-GPU 资源使用 `ComputeBuffer`。实例球谐和法线变换集中在 `Shader/Foliage/Include/Foliage.hlsl`。`FOLIAGE_LOD_WEIGHT` 与 `FOLIAGE_GPU_TEMPORAL` 只在对应淡化桶绘制期间打开。
+GPU 资源使用 `ComputeBuffer`。实例球谐和法线变换集中在 `Shader/Foliage/Include/Foliage.hlsl`。`FOLIAGE_LOD_FADE` 只在 Fade 桶绘制期间打开，树干的 Stable 变体不含 `discard`。
 
 `Landscape/Grass` 中的 `SetupNatureRenderer`、`_NatureRendererBuffer`、`_NatureRendererDistanceControl` 和 `NatureRendererInstancing` 保留在现有 Pass 上。运行时草绘制继续使用 `_GrassElementBuffer`。
 
 风子系统保持现有文件版式。`WindSettings` 的 Gust 与 Shiver 序列化别名保留。
-
-已有公开拼写保持不变：`OnRegiste`、`UnRegiste`、`sectionIndexs`、`CaculateBoundRadius`、`CaculateWorldBound`、`treeTransfroms`、`lODInfos`。
 
 几何类型保持 `Aabb`、`FrustumPlane`、`BoundSphere`、`InstanceTransform`、`FoliageMesh`，避免与引擎同名类型冲突。
 
@@ -58,12 +56,12 @@ GPU 资源使用 `ComputeBuffer`。实例球谐和法线变换集中在 `Shader/
 [MethodImpl(MethodImplOptions.AggressiveInlining)]
 public unsafe void Cull(CommandBuffer cmdBuffer, in FoliageView view, in NativeList<JobHandle> taskHandles)
 {
-    var treeCullingJob = new TreeCullLodJob();
+    var cellJob = new TreeCullCellsJob();
     {
-        treeCullingJob.planes = view.planes;
-        treeCullingJob.viewOrigin = view.origin;
+        cellJob.planes = view.planes;
+        cellJob.viewOrigin = view.origin;
     }
-    taskHandles.Add(treeCullingJob.Schedule(m_ChunkMasks.Length, 4));
+    taskHandles.Add(cellJob.Schedule(m_Data.cells.Length, 16));
 }
 ```
 
@@ -83,6 +81,7 @@ Job 字段在赋值块中写入。
 
 - 未经明确要求，把截图、录屏、Game 画面、渲染对照图及其 `.meta` 加入 Git、Git LFS 或推送到远端。验证结论写入 `Docs/DELIVERY.md`；临时媒体放在仓库外，验证结束后删除。
 - 为绕过体积限制而转换或压缩上述媒体。
+- 给资产加版本号，或保留旧格式的读取分支。结构变化后重新 Bake。
 - 新增 `DESIGN.md`，或用界面规范条款重写本包结构。
 - 为类型名添加 `F` 前缀，或用 `FormerlySerializedAs` 迁移类型名。风参数上已经存在的字段别名除外。
 - 让场景再保存整张密度图，或让全图缓冲与流式页同时成为运行路径。
@@ -90,7 +89,7 @@ Job 字段在赋值块中写入。
 - 把草页 scatter 放进共享 `taskHandles`，或为了绘制去等待未完成的 scatter。
 - 用 `Task`、`async`、`Thread`、`Awaitable` 执行 scatter，或用它们包装热路径上的 `JobHandle`。
 - 用计算着色器执行草 scatter。
-- 在顶点着色器中查找 run 或掩码。
+- 在顶点着色器中查找 run 或掩码。树的顶点着色器只按本次绘制固定的 `_TreeSegment` 读取一次段起点。
 - 引入 `GraphicsBuffer`。
 - 先写全量可见标记再扫描一遍来代替压缩。
 - 恢复固定区间全图上传、顺序前缀计数或按空间格各持一份缓冲。
@@ -100,7 +99,7 @@ Job 字段在赋值块中写入。
 - 新建测试程序集。断言留在现有 Runtime。
 - 修改着色器资源路径、`package.json` 的 `name`，或删除风参数的序列化别名。
 - 删除 `DummyFoliageShaders.cs`。
-- 增加内部 BVH、草网格 LOD、运行时可变的 `numSection`、跨格双归属、草的 GPU 撒点、由顶点着色器寻址 run，或整场景 GPU 驱动的第二套路径。
+- 把平铺的 `TreeChunk` 扩成多层 BVH，增加草网格 LOD、运行时可变的 `numSection`、跨格双归属、草的 GPU 撒点、由顶点着色器寻址 run，或整场景 GPU 驱动的第二套路径。
 
 ## 每步核对
 

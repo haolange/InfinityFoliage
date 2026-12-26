@@ -14,11 +14,6 @@ namespace Landscape.FoliagePipeline.Editor
             UnityEditor.SceneManagement.EditorSceneManager.sceneSaving += PreSave;
         }
 
-        void OnValidate()
-        {
-
-        }
-
         public override void OnInspectorGUI()
         {
             serializedObject.Update();

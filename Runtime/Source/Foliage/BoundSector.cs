@@ -14,54 +14,37 @@ namespace Landscape.FoliagePipeline
         public Aabb bound;
         public BoundSection[] sections;
         [NonSerialized]
-        public NativeArray<byte> visibleMap;
+        public NativeArray<float> viewDistances;
         [NonSerialized]
         public NativeArray<BoundSection> nativeSections;
 
-        public BoundSector(in int numSection, in int sectorSize, in int sectionSize, in float3 sectorPivotPosition, in Aabb sectorBound, in bool needSections = true)
+        public BoundSector(in float3 terrainPosition, in Aabb terrainBound)
         {
-            int sectorSizeHalf = sectorSize / 2;
-            int sectionSizeHalf = sectionSize / 2;
-            bound = new Aabb(new float3(sectorPivotPosition.x + sectorSizeHalf, sectorPivotPosition.y + (sectorBound.size.y * 0.5f), sectorPivotPosition.z + sectorSizeHalf), sectorBound.size);
-
-            if (!needSections) { return; }
-            sections = new BoundSection[numSection * numSection];
-            for (int x = 0; x < numSection; ++x)
-            {
-                for (int y = 0; y < numSection; ++y)
-                {
-                    int sectionIndex = FoliageLogic.CellIndex(x, y, numSection);
-                    float3 sectionPivotPosition = sectorPivotPosition + new float3(sectionSize * x, 0, sectionSize * y);
-                    float3 sectionCenterPosition = sectionPivotPosition + new float3(sectionSizeHalf, 0, sectionSizeHalf);
-
-                    sections[sectionIndex] = new BoundSection();
-                    sections[sectionIndex].pivotPosition = sectionPivotPosition.xz;
-                    sections[sectionIndex].boundBox = new Aabb(sectionCenterPosition, new float3(sectionSize, 1, sectionSize));
-                }
-            }
+            bound = new Aabb(terrainPosition + terrainBound.center, terrainBound.size);
         }
 
         public void BuildNativeCollection()
         {
-            visibleMap = new NativeArray<byte>(sections.Length, Allocator.Persistent);
+            viewDistances = new NativeArray<float>(sections.Length, Allocator.Persistent);
             nativeSections = new NativeArray<BoundSection>(sections.Length, Allocator.Persistent);
             NativeArray<BoundSection>.Copy(sections, nativeSections);
         }
 
         public void ReleaseNativeCollection()
         {
-            if (visibleMap.IsCreated) { visibleMap.Dispose(); }
+            if (viewDistances.IsCreated) { viewDistances.Dispose(); }
             if (nativeSections.IsCreated) { nativeSections.Dispose(); }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public unsafe JobHandle Cull(in float drawDistance, in float4 viewOrigin, in FrustumPlane* planes)
+        public unsafe JobHandle Cull(in float drawDistance, in float3 reach, in float4 viewOrigin, in FrustumPlane* planes)
         {
             var cullingJob = new SectionCullingJob();
             {
+                cullingJob.reach = reach;
                 cullingJob.planes = planes;
                 cullingJob.viewOrigin = viewOrigin;
-                cullingJob.visibleMap = visibleMap;
+                cullingJob.viewDistances = viewDistances;
                 cullingJob.cullDistance = drawDistance + (drawDistance * 0.5f);
                 cullingJob.sectionBounds = (BoundSection*)nativeSections.GetUnsafePtr();
             }
@@ -69,41 +52,28 @@ namespace Landscape.FoliagePipeline
         }
 
 #if UNITY_EDITOR
-        public void BuildBounds(in int sectorSize, in int sectionSize, in float scaleY, in float3 terrianPosition, Texture2D heightmap)
+        // A cell spans the ground its texels cover, including the height samples on its far edges.
+        public void BuildSections(in int numSection, in float3 terrainPosition, TerrainData terrainData)
         {
-            int sectorSizeHalf = sectorSize / 2;
-
-            for (int i = 0; i < sections.Length; ++i)
+            int texels = terrainData.heightmapResolution - 1;
+            float3 cellSize = (float3)terrainData.size / numSection;
+            sections = new BoundSection[numSection * numSection];
+            for (int x = 0; x < numSection; ++x)
             {
-                ref BoundSection section = ref sections[i];
-                float2 positionScale = new float2(terrianPosition.x, terrianPosition.z) + new float2(sectorSizeHalf, sectorSizeHalf);
-                float2 rectUV = new float2((section.pivotPosition.x - positionScale.x) + sectorSizeHalf, (section.pivotPosition.y - positionScale.y) + sectorSizeHalf);
-
-                int reverseScale = sectorSize - sectionSize;
-                Color[] heightValues = heightmap.GetPixels(Mathf.FloorToInt(rectUV.x), reverseScale - Mathf.FloorToInt(rectUV.y), Mathf.FloorToInt(sectionSize), Mathf.FloorToInt(sectionSize), 0);
-
-                float minHeight = heightValues[0].r;
-                float maxHeight = heightValues[0].r;
-                for (int j = 0; j < heightValues.Length; ++j)
+                for (int y = 0; y < numSection; ++y)
                 {
-                    if (minHeight > heightValues[j].r)
-                    {
-                        minHeight = heightValues[j].r;
-                    }
+                    int2 cell = new int2(x, y);
+                    int2 min = cell * texels / numSection;
+                    int2 max = (((cell + 1) * texels) + numSection - 1) / numSection;
+                    float[,] heights = terrainData.GetHeights(min.x, min.y, max.x - min.x + 1, max.y - min.y + 1);
+                    float2 range = heights[0, 0];
+                    foreach (float height in heights) { range = new float2(math.min(range.x, height), math.max(range.y, height)); }
 
-                    if (maxHeight < heightValues[j].r)
-                    {
-                        maxHeight = heightValues[j].r;
-                    }
+                    range *= terrainData.size.y;
+                    float3 center = new float3((x + 0.5f) * cellSize.x, (range.x + range.y) * 0.5f, (y + 0.5f) * cellSize.z);
+                    float3 size = new float3(cellSize.x, math.max(range.y - range.x, 1f), cellSize.z);
+                    sections[FoliageLogic.CellIndex(x, y, numSection)].boundBox = new Aabb(terrainPosition + center, size);
                 }
-
-                int halfSectionSize = sectionSize / 2;
-                float3 centerPosition = new float3(section.pivotPosition.x, 0, section.pivotPosition.y) + new float3(halfSectionSize, 0, halfSectionSize);
-                float posY = ((centerPosition.y + minHeight * scaleY) + (centerPosition.y + maxHeight * scaleY)) * 0.5f;
-                float sizeY = math.abs((centerPosition.y + minHeight * scaleY) - (centerPosition.y + maxHeight * scaleY));
-                if (sizeY < 1f) { sizeY = 1f; }
-                float3 newBoundCenter = new float3(centerPosition.x, posY, centerPosition.z);
-                section.boundBox = new Aabb(newBoundCenter, new float3(sectionSize, sizeY, sectionSize));
             }
         }
 #endif
